@@ -3,11 +3,11 @@
 use crate::{capture, desktop::{self, DesktopSync}, encode, input::Injector, server::Shared, tlog};
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MAX_IN_FLIGHT, PROTOCOL_VERSION};
+use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MonitorInfo, MAX_IN_FLIGHT, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -16,6 +16,10 @@ enum CapCmd {
     Ack,
     Refresh,
     Config { quality: Option<u8>, fps: Option<u8> },
+}
+
+fn monitors_msg(current: i32) -> Message {
+    json(&HostMsg::Monitors { list: capture::monitors(), current })
 }
 
 fn json(m: &HostMsg) -> Message {
@@ -47,8 +51,12 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
         anyhow::bail!("密碼錯誤（第 {n} 次）");
     }
     shared.record_auth(true);
-    let (w, h) = capture::screen_size();
-    sink.send(json(&HostMsg::AuthOk { w, h })).await?;
+    // 預設顯示主螢幕；sel = 螢幕索引（-1 = 全部），area = 目前對應的虛擬桌面範圍
+    let sel = Arc::new(AtomicI32::new(capture::primary_index()));
+    let first_area = capture::select_rect(sel.load(Ordering::SeqCst));
+    let area = Arc::new(Mutex::new(first_area));
+    sink.send(json(&HostMsg::AuthOk { w: first_area.w, h: first_area.h })).await?;
+    sink.send(monitors_msg(sel.load(Ordering::SeqCst))).await?;
     let count = shared.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     tlog!("[{peer}] 已連線（目前 {count} 個連線）");
 
@@ -57,10 +65,11 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<CapCmd>();
     let (q, f) = (shared.cfg.quality, shared.cfg.fps);
     let cap_out = out_tx.clone();
+    let (cap_sel, cap_area) = (sel.clone(), area.clone());
     let cap_thread = std::thread::Builder::new()
         .name("capture".into())
-        .spawn(move || capture_loop(cap_out, cmd_rx, q, f))?;
-    drop(out_tx);
+        .spawn(move || capture_loop(cap_out, cmd_rx, q, f, cap_sel, cap_area))?;
+    let ctl_out = out_tx;
 
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
@@ -73,6 +82,7 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
 
     // ── 輸入注入執行緒（每次注入前跟著切到目前的輸入桌面：UAC / 鎖定畫面也能操作） ──
     let (in_tx, in_rx) = std_mpsc::channel::<ClientMsg>();
+    let in_area = area.clone();
     let input_thread = std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut desk = DesktopSync::new();
         let mut injector = Injector::new();
@@ -81,7 +91,8 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
             if m == ClientMsg::CtrlAltDel {
                 desktop::request_ctrl_alt_del();
             } else {
-                injector.handle(&m, capture::screen_size());
+                let a = *in_area.lock().unwrap();
+                injector.handle(&m, a);
             }
         }
         desk.sync();
@@ -108,6 +119,13 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
                 ClientMsg::Config { quality, fps } => {
                     let _ = cmd_tx.send(CapCmd::Config { quality, fps });
                 }
+                ClientMsg::SelectMonitor { index } => {
+                    let n = capture::monitors().len() as i32;
+                    // 只有一個螢幕時固定 0；否則 -1 = 全部，其餘夾在範圍內
+                    let index = if n <= 1 { 0 } else if index < 0 { -1 } else { index.min(n - 1) };
+                    sel.store(index, Ordering::SeqCst);
+                    let _ = ctl_out.send(monitors_msg(index)).await;
+                }
                 ClientMsg::Auth { .. } => {}
                 other => {
                     let _ = in_tx.send(other);
@@ -123,6 +141,7 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
 
     drop(in_tx); // 輸入執行緒會放開所有按鍵後結束
     drop(cmd_tx); // 擷取執行緒會因 channel 關閉而結束
+    drop(ctl_out);
     writer.abort();
     let _ = tokio::task::spawn_blocking(move || {
         let _ = input_thread.join();
@@ -135,11 +154,18 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
 }
 
 /// 擷取迴圈（獨立執行緒）：擷取 → 比對 → 編碼 → 送出；以 ack credit 做流量控制
-fn capture_loop(out: mpsc::Sender<Message>, cmds: std_mpsc::Receiver<CapCmd>, mut quality: u8, mut fps: u8) {
+fn capture_loop(
+    out: mpsc::Sender<Message>,
+    cmds: std_mpsc::Receiver<CapCmd>,
+    mut quality: u8,
+    mut fps: u8,
+    sel: Arc<AtomicI32>,
+    area: Arc<Mutex<MonitorInfo>>,
+) {
     let mut cap = capture::Capturer::new();
     let mut desk = DesktopSync::new();
     let mut prev: Vec<u8> = Vec::new();
-    let (mut prev_w, mut prev_h) = (0u32, 0u32);
+    let mut prev_area: Option<MonitorInfo> = None;
     let mut credits = MAX_IN_FLIGHT;
     let mut last_cursor = (i32::MIN, i32::MIN);
     let mut last_change = Instant::now();
@@ -195,7 +221,9 @@ fn capture_loop(out: mpsc::Sender<Message>, cmds: std_mpsc::Receiver<CapCmd>, mu
             prev.clear();
         }
 
-        if let Err(e) = cap.capture() {
+        let rect = capture::select_rect(sel.load(Ordering::SeqCst));
+        *area.lock().unwrap() = rect;
+        if let Err(e) = cap.capture(rect) {
             if !fail_logged {
                 tlog!("擷取失敗：{e:#}");
                 fail_logged = true;
@@ -206,17 +234,18 @@ fn capture_loop(out: mpsc::Sender<Message>, cmds: std_mpsc::Receiver<CapCmd>, mu
         fail_logged = false;
 
         let (w, h) = (cap.w, cap.h);
-        if (w, h) != (prev_w, prev_h) {
+        // 切換螢幕或解析度改變：通知客戶端並重送整張
+        if prev_area != Some(rect) {
             if out.blocking_send(json(&HostMsg::Size { w, h })).is_err() {
                 break;
             }
             prev.clear();
-            prev_w = w;
-            prev_h = h;
+            prev_area = Some(rect);
         }
 
         let rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
-        let cursor = capture::cursor_pos();
+        let (gx, gy) = capture::cursor_pos();
+        let cursor = (gx - rect.x, gy - rect.y);
 
         if rects.is_empty() && cursor == last_cursor {
             // 畫面靜止超過 1 秒就降到約 10fps 檢查，省 CPU

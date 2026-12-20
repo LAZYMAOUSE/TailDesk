@@ -119,6 +119,7 @@ function disconnect() {
   if (S.ws) S.ws.close();
   S.authed = false;
   S.everAuthed = false;
+  S.wantMonitor = false;
   closeKeyboard();
   showUI(false);
   setStatus(null);
@@ -139,6 +140,8 @@ function onHostMsg(m) {
       showUI(true);
       send({ t: 'config', quality: prefs.quality, fps: prefs.fps });
       native('idle', true);
+      if (S.wantMonitor && S.monitor != null) send({ t: 'select_monitor', index: S.monitor });
+      rememberTarget();
       onAuthOk && onAuthOk();
       break;
     case 'auth_fail':
@@ -147,11 +150,20 @@ function onHostMsg(m) {
       S.everAuthed = false;
       setStatus(null);
       showUI(false);
-      showLogin();
       loginError(m.msg || '驗證失敗');
+      if (IS_APP && S.target && S.target.id) {
+        // App：直接打開這台主機的密碼欄，改好按「儲存並連線」
+        const h = loadHosts().find((x) => x.id === S.target.id);
+        if (h) editHost(h, true);
+      }
       break;
     case 'size':
       setSize(m.w, m.h);
+      break;
+    case 'monitors':
+      S.monitors = m.list.length;
+      S.monitor = m.current;
+      updateScreenBtn();
       break;
     case 'error':
       toast(m.msg);
@@ -159,6 +171,22 @@ function onHostMsg(m) {
   }
 }
 let onAuthOk = null;
+
+// 連線成功：App 模式把密碼存回主機清單，並記住「上次連線的主機」供下次自動連線
+function rememberTarget() {
+  if (!IS_APP || !S.target || !S.target.id) return;
+  const hosts = loadHosts();
+  const h = hosts.find((x) => x.id === S.target.id);
+  if (h && h.pw !== S.target.pw) { h.pw = S.target.pw; saveHosts(hosts); }
+  store.set('td.last', S.target.id);
+}
+
+// 多螢幕：依序切換 螢幕 1 → 2 → … → 全部
+function updateScreenBtn() {
+  const b = $('#btnScreen');
+  b.hidden = !(S.monitors > 1);
+  b.textContent = S.monitor < 0 ? '🖵 全部' : `🖵 ${S.monitor + 1}`;
+}
 
 // ───────────────────────── 畫面 ─────────────────────────
 let renderChain = Promise.resolve();
@@ -796,6 +824,13 @@ onTap($('#btnSettings'), () => {
   updateButtons();
 });
 onTap($('#btnFit'), () => { fit(); toast('適應畫面'); });
+onTap($('#btnScreen'), () => {
+  const n = S.monitors || 1;
+  const next = S.monitor < 0 ? 0 : (S.monitor + 1 >= n ? -1 : S.monitor + 1);
+  S.wantMonitor = true;
+  send({ t: 'select_monitor', index: next });
+  toast(next < 0 ? '顯示全部螢幕' : `螢幕 ${next + 1} / ${n}`);
+});
 onTap($('#btnClose'), () => { if (confirm('中斷連線？')) disconnect(); });
 
 document.querySelectorAll('#keysPanel [data-key]').forEach((b) => onTap(b, () => tapKey(b.dataset.key)));
@@ -881,14 +916,15 @@ function renderHosts() {
     li.addEventListener('click', (e) => {
       if (e.target.closest('.edit')) { editHost(h); return; }
       $('#loginMsg').textContent = '';
-      connect({ addr: h.addr, pw: h.pw });
+      if (!h.pw) { editHost(h, true); $('#loginMsg').textContent = '請輸入連線密碼'; return; }
+      connect({ id: h.id, addr: h.addr, pw: h.pw });
     });
     ul.appendChild(li);
   });
 }
 
 let editingId = null;
-function editHost(h) {
+function editHost(h, focusPw) {
   editingId = h ? h.id : null;
   $('#hostList').hidden = true;
   $('#hostForm').hidden = false;
@@ -896,6 +932,7 @@ function editHost(h) {
   $('#hfAddr').value = h ? h.addr : '';
   $('#hfPw').value = h ? h.pw : '';
   $('#hfDelete').hidden = !h;
+  if (focusPw) setTimeout(() => $('#hfPw').focus(), 50);
 }
 
 $('#addHost').addEventListener('click', () => editHost(null));
@@ -915,6 +952,9 @@ $('#hostForm').addEventListener('submit', (e) => {
   if (i >= 0) hosts[i] = item; else hosts.push(item);
   saveHosts(hosts);
   showLogin();
+  $('#hfPw').blur();
+  if (item.pw) connect({ id: item.id, addr: item.addr, pw: item.pw });
+  else $('#loginMsg').textContent = '已儲存；點主機連線時會再詢問密碼';
 });
 
 $('#quickForm').addEventListener('submit', (e) => {
@@ -944,7 +984,10 @@ function makeTouchIcon() {
 // ───────────────────────── 啟動 ─────────────────────────
 updateButtons();
 showLogin();
-if (!IS_APP) {
+if (IS_APP) {
+  const last = loadHosts().find((x) => x.id === store.get('td.last'));
+  if (last && last.pw) connect({ id: last.id, addr: last.addr, pw: last.pw });
+} else {
   makeTouchIcon();
   const saved = store.get('td.webpw');
   if (saved) {

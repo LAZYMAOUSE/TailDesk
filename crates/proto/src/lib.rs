@@ -50,6 +50,8 @@ pub enum ClientMsg {
     ReleaseAll,
     /// 送出 Ctrl+Alt+Del（需 Host 以服務模式執行）
     CtrlAltDel,
+    /// 切換螢幕：index 對應 Monitors.list；-1 = 全部螢幕
+    SelectMonitor { index: i32 },
 }
 
 /// Host → Client
@@ -60,7 +62,19 @@ pub enum HostMsg {
     AuthOk { w: u32, h: u32 },
     AuthFail { msg: String },
     Size { w: u32, h: u32 },
+    /// 螢幕清單（由左到右排序）與目前選擇（-1 = 全部）
+    Monitors { list: Vec<MonitorInfo>, current: i32 },
     Error { msg: String },
+}
+
+/// 一個螢幕在 Windows 虛擬桌面中的位置（實體像素）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub primary: bool,
 }
 
 /// 把使用者輸入的主機位址整理成 `host:port`（沒寫埠號就補預設埠）

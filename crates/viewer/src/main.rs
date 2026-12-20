@@ -80,6 +80,9 @@ struct Session {
     wheel: Vec2,
     fullscreen: bool,
     show_bar: bool,
+    monitors: usize,
+    monitor: i32,
+    chose_monitor: bool,
 }
 
 impl Session {
@@ -102,6 +105,9 @@ impl Session {
             wheel: Vec2::ZERO,
             fullscreen: false,
             show_bar: true,
+            monitors: 1,
+            monitor: 0,
+            chose_monitor: false,
         }
     }
 
@@ -269,6 +275,17 @@ impl eframe::App for App {
     }
 }
 
+/// 連線成功後自動記住主機與密碼（新主機加入清單；既有主機更新密碼）
+fn remember_host(cfg: &mut ViewerConfig, host: &HostEntry) {
+    let key = taildesk_proto::normalize_addr(&host.addr);
+    match cfg.hosts.iter_mut().find(|h| taildesk_proto::normalize_addr(&h.addr) == key) {
+        Some(h) if h.password == host.password => return,
+        Some(h) => h.password = host.password.clone(),
+        None => cfg.hosts.push(host.clone()),
+    }
+    cfg.save();
+}
+
 fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     let ctx = ui.ctx().clone();
 
@@ -283,6 +300,14 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 s.remote_name = name;
                 s.ensure_texture(&ctx, w, h);
                 s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
+                if s.chose_monitor {
+                    s.send(ClientMsg::SelectMonitor { index: s.monitor }); // 重連後維持原本選的螢幕
+                }
+                remember_host(cfg, &s.host);
+            }
+            net::NetEvent::Monitors { count, current } => {
+                s.monitors = count;
+                s.monitor = current;
             }
             net::NetEvent::Size { w, h } => s.ensure_texture(&ctx, w, h),
             net::NetEvent::Frame { cursor, rects } => {
@@ -350,6 +375,14 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 if ui.button("📋 傳送剪貼簿文字").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
                     if let Some(text) = read_clipboard_text() {
                         s.send(ClientMsg::Text { s: text });
+                    }
+                }
+                if s.monitors > 1 {
+                    let label = if s.monitor < 0 { "🖵 全部螢幕".to_string() } else { format!("🖵 螢幕 {}/{}", s.monitor + 1, s.monitors) };
+                    if ui.button(label).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
+                        let next = if s.monitor < 0 { 0 } else if s.monitor + 1 >= s.monitors as i32 { -1 } else { s.monitor + 1 };
+                        s.chose_monitor = true;
+                        s.send(ClientMsg::SelectMonitor { index: next });
                     }
                 }
                 if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {

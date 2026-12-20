@@ -5,7 +5,7 @@
 use crate::keymap::code_to_vk;
 use std::collections::HashSet;
 use std::mem::size_of;
-use taildesk_proto::ClientMsg;
+use taildesk_proto::{ClientMsg, MonitorInfo};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub struct Injector {
@@ -19,9 +19,10 @@ impl Injector {
     }
 
     /// 處理輸入類訊息；回傳 false 代表不是輸入訊息
-    pub fn handle(&mut self, msg: &ClientMsg, screen: (u32, u32)) -> bool {
+    /// `area`：目前畫面對應到虛擬桌面的範圍（客戶端座標相對於它）
+    pub fn handle(&mut self, msg: &ClientMsg, area: MonitorInfo) -> bool {
         match msg {
-            ClientMsg::Move { x, y } => self.move_abs(*x, *y, screen),
+            ClientMsg::Move { x, y } => self.move_abs(*x, *y, area),
             ClientMsg::Button { b, down } => self.button(*b, *down),
             ClientMsg::Wheel { dx, dy } => self.wheel(*dx, *dy),
             ClientMsg::Key { code, down } => {
@@ -36,13 +37,14 @@ impl Injector {
         true
     }
 
-    fn move_abs(&mut self, x: i32, y: i32, (w, h): (u32, u32)) {
-        let x = x.clamp(0, w as i32 - 1) as i64;
-        let y = y.clamp(0, h as i32 - 1) as i64;
-        // 正規化到 0..65535（主螢幕）
-        let nx = (x * 65535 / (w as i64 - 1).max(1)) as i32;
-        let ny = (y * 65535 / (h as i64 - 1).max(1)) as i32;
-        send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, nx, ny, 0)]);
+    fn move_abs(&mut self, x: i32, y: i32, area: MonitorInfo) {
+        // 轉成虛擬桌面座標，再正規化到 0..65535（多螢幕用 VIRTUALDESK）
+        let vx = (area.x + x.clamp(0, area.w as i32 - 1)) as i64;
+        let vy = (area.y + y.clamp(0, area.h as i32 - 1)) as i64;
+        let v = crate::capture::virtual_rect();
+        let nx = ((vx - v.x as i64) * 65535 / (v.w as i64 - 1).max(1)) as i32;
+        let ny = ((vy - v.y as i64) * 65535 / (v.h as i64 - 1).max(1)) as i32;
+        send(&[mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)]);
     }
 
     fn button(&mut self, b: u8, down: bool) {
