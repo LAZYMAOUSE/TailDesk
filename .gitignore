@@ -1,0 +1,9 @@
+/target
+/dist
+# iOS 產物（由 xcodegen / xcodebuild 產生）
+/ios/TailDesk.xcodeproj
+/ios/TailDesk/Info.plist
+/ios/build
+/ios/Payload
+/ios/*.ipa
+.DS_Store

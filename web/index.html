@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="TailDesk">
+<meta name="theme-color" content="#0b0f14">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" id="touchIcon">
+<link rel="stylesheet" href="style.css">
+<title>TailDesk</title>
+</head>
+<body>
+
+<!-- 遠端畫面 -->
+<div id="stage">
+  <canvas id="screen" width="16" height="9"></canvas>
+  <div id="cursor"><svg viewBox="0 0 16 24" width="16" height="24"><path d="M1 1 L1 19 L5.5 14.5 L8.5 22 L11.5 20.8 L8.6 13.5 L14.5 13.5 Z" fill="#fff" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/></svg></div>
+  <div id="ripple"></div>
+</div>
+
+<!-- 主機清單 / 登入 -->
+<div id="login" class="screen">
+  <div class="card">
+    <div class="brand"><img src="icon.svg" alt="" width="40" height="40"><h1>TailDesk</h1></div>
+
+    <!-- 由 Host 直接提供網頁時：只需要密碼 -->
+    <form id="quickForm" hidden>
+      <p class="sub">主機：<b id="quickHost"></b></p>
+      <input id="quickPw" type="password" placeholder="連線密碼" autocomplete="current-password">
+      <label class="check"><input type="checkbox" id="quickRemember" checked> 記住密碼</label>
+      <button type="submit" class="primary">連線</button>
+    </form>
+
+    <!-- App 模式：多主機清單 -->
+    <div id="hostList" hidden>
+      <ul id="hosts"></ul>
+      <button id="addHost" class="ghost">＋ 新增主機</button>
+    </div>
+    <form id="hostForm" hidden>
+      <input id="hfName" placeholder="名稱（例：家裡電腦）">
+      <input id="hfAddr" placeholder="Tailscale IP 或名稱，例：100.64.1.2 或 my-pc" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <input id="hfPw" type="password" placeholder="連線密碼">
+      <div class="row">
+        <button type="button" id="hfCancel" class="ghost">取消</button>
+        <button type="submit" class="primary">儲存</button>
+      </div>
+      <button type="button" id="hfDelete" class="danger" hidden>刪除此主機</button>
+    </form>
+
+    <p id="loginMsg" class="msg"></p>
+  </div>
+</div>
+
+<!-- 狀態提示 -->
+<div id="status" hidden></div>
+<div id="toast" hidden></div>
+
+<!-- 工具列 -->
+<div id="toolbar" hidden>
+  <button id="tbHandle" class="handle" aria-label="工具列">⋯</button>
+  <div id="tbItems">
+    <button id="btnMouse" title="滑鼠模式">🖱 觸控板</button>
+    <button id="btnKbd" title="鍵盤">⌨ 鍵盤</button>
+    <button id="btnKeys" title="特殊鍵">⌘ 按鍵</button>
+    <button id="btnFit" title="適應畫面">⤢</button>
+    <button id="btnSettings" title="設定">⚙</button>
+    <button id="btnClose" title="中斷連線">✕</button>
+  </div>
+</div>
+
+<!-- 一鍵切換：雙指 滾輪 ⇄ 縮放 -->
+<button id="pinchFab" hidden></button>
+
+<!-- 特殊鍵面板 -->
+<div id="keysPanel" class="sheet" hidden>
+  <div class="krow">
+    <button data-mod="ControlLeft">Ctrl</button>
+    <button data-mod="AltLeft">Alt</button>
+    <button data-mod="ShiftLeft">Shift</button>
+    <button data-mod="MetaLeft">Win</button>
+    <button data-key="Escape">Esc</button>
+    <button data-key="Tab">Tab</button>
+  </div>
+  <div class="krow">
+    <button data-key="Home">Home</button>
+    <button data-key="End">End</button>
+    <button data-key="PageUp">PgUp</button>
+    <button data-key="PageDown">PgDn</button>
+    <button data-key="Delete">Del</button>
+    <button data-key="Backspace">⌫</button>
+  </div>
+  <div class="krow">
+    <button data-key="ArrowLeft">←</button>
+    <button data-key="ArrowUp">↑</button>
+    <button data-key="ArrowDown">↓</button>
+    <button data-key="ArrowRight">→</button>
+    <button data-key="Enter">Enter</button>
+    <button data-key="PrintScreen">PrtSc</button>
+  </div>
+  <div class="krow fkeys">
+    <button data-key="F1">F1</button><button data-key="F2">F2</button><button data-key="F3">F3</button>
+    <button data-key="F4">F4</button><button data-key="F5">F5</button><button data-key="F6">F6</button>
+    <button data-key="F7">F7</button><button data-key="F8">F8</button><button data-key="F9">F9</button>
+    <button data-key="F10">F10</button><button data-key="F11">F11</button><button data-key="F12">F12</button>
+  </div>
+  <div class="krow combos">
+    <button data-combo="ControlLeft+KeyC">複製</button>
+    <button data-combo="ControlLeft+KeyV">貼上</button>
+    <button data-combo="ControlLeft+KeyX">剪下</button>
+    <button data-combo="ControlLeft+KeyZ">復原</button>
+    <button data-combo="ControlLeft+KeyA">全選</button>
+    <button data-combo="ControlLeft+KeyS">儲存</button>
+  </div>
+  <div class="krow combos">
+    <button data-combo="AltLeft+Tab">Alt+Tab</button>
+    <button data-combo="AltLeft+F4">Alt+F4</button>
+    <button data-combo="MetaLeft+KeyD">桌面</button>
+    <button data-combo="MetaLeft+KeyE">檔案總管</button>
+    <button data-combo="ControlLeft+ShiftLeft+Escape">工作管理員</button>
+    <button data-combo="MetaLeft+KeyL">鎖定</button>
+  </div>
+  <div class="krow combos">
+    <button data-special="cad" class="warn">Ctrl+Alt+Del</button>
+    <button data-combo="MetaLeft+KeyR">執行</button>
+    <button data-combo="MetaLeft+KeyX">Win+X</button>
+    <button data-combo="MetaLeft+Tab">工作檢視</button>
+    <button data-combo="MetaLeft+ShiftLeft+KeyS">截圖</button>
+    <button data-combo="MetaLeft+KeyI">設定</button>
+  </div>
+</div>
+
+<!-- 設定面板 -->
+<div id="settingsPanel" class="sheet" hidden>
+  <label>畫質 <span id="qVal"></span><input type="range" id="sQuality" min="10" max="95" step="5"></label>
+  <label>每秒張數 <span id="fVal"></span><input type="range" id="sFps" min="5" max="60" step="5"></label>
+  <label>觸控板速度 <span id="spVal"></span><input type="range" id="sSpeed" min="0.4" max="4" step="0.1"></label>
+  <label>滾動速度 <span id="scVal"></span><input type="range" id="sScroll" min="0.2" max="4" step="0.1"></label>
+  <label class="check"><input type="checkbox" id="sNatural"> 自然捲動（手指往下＝內容往下）</label>
+  <div class="row">
+    <button id="sRefresh" class="ghost">重新整理畫面</button>
+    <button id="sRelease" class="ghost">放開所有按鍵</button>
+  </div>
+  <details class="help">
+    <summary>手勢說明</summary>
+    <ul>
+      <li>單指輕點：左鍵</li>
+      <li>單指長按後放開：右鍵</li>
+      <li>單指長按後移動：按住左鍵拖曳</li>
+      <li>雙指輕點：右鍵</li>
+      <li>雙指【滾輪模式】張開＝滾輪往上、收合＝滾輪往下；雙指上下滑也能捲動</li>
+      <li>雙指【縮放模式】張開/收合＝放大/縮小畫面，雙指拖曳＝移動畫面</li>
+      <li>右下角圓鈕：一鍵切換 滾輪 ⇄ 縮放</li>
+      <li>三指輕點：開關鍵盤</li>
+    </ul>
+  </details>
+</div>
+
+<!-- 隱藏的輸入框：用來叫出 iOS 鍵盤（支援注音、拼音等輸入法） -->
+<textarea id="kbInput" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter"></textarea>
+
+<script src="app.js"></script>
+</body>
+</html>

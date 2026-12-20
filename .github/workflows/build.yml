@@ -1,0 +1,77 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows（Host + Viewer）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taildesk-windows
+          path: |
+            target/release/taildesk-host.exe
+            target/release/taildesk-viewer.exe
+
+  ios:
+    name: iOS（未簽名 IPA，給 SideStore 安裝）
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安裝 XcodeGen
+        run: brew install xcodegen
+      - name: 產生 Xcode 專案
+        working-directory: ios
+        run: xcodegen generate
+      - name: 編譯（不簽名）
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project TailDesk.xcodeproj \
+            -scheme TailDesk \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: 打包 IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/TailDesk.app Payload/
+          test -f Payload/TailDesk.app/web/index.html   # 確認網頁客戶端有打包進去
+          zip -qry TailDesk.ipa Payload
+          ls -lh TailDesk.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taildesk-ios
+          path: ios/TailDesk.ipa
+
+  release:
+    name: 發佈 Release（推送 v* 標籤時）
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*

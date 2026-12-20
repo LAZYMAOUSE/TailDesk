@@ -1,0 +1,261 @@
+//! 一個已連線客戶端的工作階段：驗證 → 擷取執行緒 + 輸入處理。
+
+use crate::{capture, desktop::{self, DesktopSync}, encode, input::Injector, server::Shared, tlog};
+use futures_util::{SinkExt, StreamExt};
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MAX_IN_FLIGHT, PROTOCOL_VERSION};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+enum CapCmd {
+    Ack,
+    Refresh,
+    Config { quality: Option<u8>, fps: Option<u8> },
+}
+
+fn json(m: &HostMsg) -> Message {
+    Message::text(serde_json::to_string(m).unwrap())
+}
+
+pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
+    let (mut sink, mut stream) = ws.split();
+    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+    sink.send(json(&HostMsg::Hello { name, version: PROTOCOL_VERSION })).await?;
+
+    // ── 驗證 ──
+    let first = tokio::time::timeout(Duration::from_secs(20), stream.next()).await;
+    let password = match first {
+        Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
+            Ok(ClientMsg::Auth { password }) => password,
+            _ => anyhow::bail!("第一個訊息必須是 auth"),
+        },
+        _ => anyhow::bail!("等待驗證逾時"),
+    };
+    if shared.locked_out() {
+        sink.send(json(&HostMsg::AuthFail { msg: "嘗試次數過多，請 1 分鐘後再試".into() })).await.ok();
+        anyhow::bail!("鎖定中，拒絕驗證");
+    }
+    if !shared.check_password(&password) {
+        let n = shared.record_auth(false);
+        tokio::time::sleep(Duration::from_secs(n.min(5) as u64)).await;
+        sink.send(json(&HostMsg::AuthFail { msg: "密碼錯誤".into() })).await.ok();
+        anyhow::bail!("密碼錯誤（第 {n} 次）");
+    }
+    shared.record_auth(true);
+    let (w, h) = capture::screen_size();
+    sink.send(json(&HostMsg::AuthOk { w, h })).await?;
+    let count = shared.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+    tlog!("[{peer}] 已連線（目前 {count} 個連線）");
+
+    // ── 啟動擷取執行緒與傳送工作 ──
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(4);
+    let (cmd_tx, cmd_rx) = std_mpsc::channel::<CapCmd>();
+    let (q, f) = (shared.cfg.quality, shared.cfg.fps);
+    let cap_out = out_tx.clone();
+    let cap_thread = std::thread::Builder::new()
+        .name("capture".into())
+        .spawn(move || capture_loop(cap_out, cmd_rx, q, f))?;
+    drop(out_tx);
+
+    let writer = tokio::spawn(async move {
+        while let Some(m) = out_rx.recv().await {
+            if sink.send(m).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    // ── 輸入注入執行緒（每次注入前跟著切到目前的輸入桌面：UAC / 鎖定畫面也能操作） ──
+    let (in_tx, in_rx) = std_mpsc::channel::<ClientMsg>();
+    let input_thread = std::thread::Builder::new().name("input".into()).spawn(move || {
+        let mut desk = DesktopSync::new();
+        let mut injector = Injector::new();
+        while let Ok(m) = in_rx.recv() {
+            desk.sync();
+            if m == ClientMsg::CtrlAltDel {
+                desktop::request_ctrl_alt_del();
+            } else {
+                injector.handle(&m, capture::screen_size());
+            }
+        }
+        desk.sync();
+        injector.release_all();
+    })?;
+
+    // ── 接收訊息 ──
+    let result: anyhow::Result<()> = async {
+        while let Some(msg) = stream.next().await {
+            let msg = msg?;
+            let text = match &msg {
+                Message::Text(t) => t.as_str(),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(cm) = serde_json::from_str::<ClientMsg>(text) else { continue };
+            match cm {
+                ClientMsg::Ack => {
+                    let _ = cmd_tx.send(CapCmd::Ack);
+                }
+                ClientMsg::Refresh => {
+                    let _ = cmd_tx.send(CapCmd::Refresh);
+                }
+                ClientMsg::Config { quality, fps } => {
+                    let _ = cmd_tx.send(CapCmd::Config { quality, fps });
+                }
+                ClientMsg::Auth { .. } => {}
+                other => {
+                    let _ = in_tx.send(other);
+                }
+            }
+            if writer.is_finished() {
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    drop(in_tx); // 輸入執行緒會放開所有按鍵後結束
+    drop(cmd_tx); // 擷取執行緒會因 channel 關閉而結束
+    writer.abort();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = input_thread.join();
+        let _ = cap_thread.join();
+    })
+    .await;
+    let count = shared.sessions.fetch_sub(1, Ordering::SeqCst) - 1;
+    tlog!("[{peer}] 已中斷（目前 {count} 個連線）");
+    result
+}
+
+/// 擷取迴圈（獨立執行緒）：擷取 → 比對 → 編碼 → 送出；以 ack credit 做流量控制
+fn capture_loop(out: mpsc::Sender<Message>, cmds: std_mpsc::Receiver<CapCmd>, mut quality: u8, mut fps: u8) {
+    let mut cap = capture::Capturer::new();
+    let mut desk = DesktopSync::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let (mut prev_w, mut prev_h) = (0u32, 0u32);
+    let mut credits = MAX_IN_FLIGHT;
+    let mut last_cursor = (i32::MIN, i32::MIN);
+    let mut last_change = Instant::now();
+    let mut waiting_since: Option<Instant> = None;
+    let mut scratch = Vec::new();
+    let mut fail_logged = false;
+
+    'outer: loop {
+        let tick = Instant::now();
+
+        // 處理指令；沒有 credit 時阻塞等待 ack
+        loop {
+            let r = if credits > 0 {
+                match cmds.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break 'outer,
+                }
+            } else {
+                match cmds.recv_timeout(Duration::from_millis(200)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => {
+                        // 客戶端很久沒回 ack：重置，避免永久卡住
+                        let since = *waiting_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() > Duration::from_secs(3) {
+                            credits = 1;
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break 'outer,
+                }
+            };
+            match r {
+                Some(CapCmd::Ack) => credits = (credits + 1).min(MAX_IN_FLIGHT),
+                Some(CapCmd::Refresh) => prev.clear(),
+                Some(CapCmd::Config { quality: q, fps: f }) => {
+                    if let Some(q) = q {
+                        quality = q.clamp(10, 95);
+                        prev.clear();
+                    }
+                    if let Some(f) = f {
+                        fps = f.clamp(1, 60);
+                    }
+                }
+                None => break,
+            }
+        }
+        waiting_since = None;
+
+        // 使用者看到的桌面換了（例如跳出 UAC、鎖定畫面）：跟過去並重送整張
+        if desk.sync() {
+            cap = capture::Capturer::new();
+            prev.clear();
+        }
+
+        if let Err(e) = cap.capture() {
+            if !fail_logged {
+                tlog!("擷取失敗：{e:#}");
+                fail_logged = true;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        fail_logged = false;
+
+        let (w, h) = (cap.w, cap.h);
+        if (w, h) != (prev_w, prev_h) {
+            if out.blocking_send(json(&HostMsg::Size { w, h })).is_err() {
+                break;
+            }
+            prev.clear();
+            prev_w = w;
+            prev_h = h;
+        }
+
+        let rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
+        let cursor = capture::cursor_pos();
+
+        if rects.is_empty() && cursor == last_cursor {
+            // 畫面靜止超過 1 秒就降到約 10fps 檢查，省 CPU
+            let idle = last_change.elapsed() > Duration::from_secs(1);
+            let interval = if idle { Duration::from_millis(100) } else { frame_interval(fps) };
+            sleep_until(tick + interval);
+            continue;
+        }
+        if !rects.is_empty() {
+            last_change = Instant::now();
+        }
+
+        let mut encoded = Vec::with_capacity(rects.len());
+        for r in rects {
+            match encode::encode_rect(&cap.buf, w as usize, r, quality, &mut scratch) {
+                Ok(d) => encoded.push((r, d)),
+                Err(e) => tlog!("JPEG 編碼失敗：{e}"),
+            }
+        }
+        let frame = encode_frame(cursor, &encoded);
+        if out.blocking_send(Message::binary(frame)).is_err() {
+            break;
+        }
+        credits -= 1;
+        last_cursor = cursor;
+        // 交換緩衝區：下一次擷取直接寫進舊的 prev，省一次複製
+        std::mem::swap(&mut prev, &mut cap.buf);
+
+        sleep_until(tick + frame_interval(fps));
+    }
+}
+
+fn frame_interval(fps: u8) -> Duration {
+    Duration::from_micros(1_000_000 / fps.max(1) as u64)
+}
+
+fn sleep_until(t: Instant) {
+    let now = Instant::now();
+    if t > now {
+        std::thread::sleep(t - now);
+    }
+}

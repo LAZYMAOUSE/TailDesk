@@ -1,0 +1,26 @@
+[package]
+name = "taildesk-host"
+description = "TailDesk 被控端：螢幕擷取 + 輸入注入 + 內建網頁客戶端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taildesk-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+jpeg-encoder = "0.7.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+taildesk-proto = { path = "../proto" }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio-tungstenite = "0.30.0"
+windows-service = "0.8.1"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_StationsAndDesktops", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Security"] }

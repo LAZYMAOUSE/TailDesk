@@ -1,0 +1,73 @@
+# XcodeGen 專案定義（在 macOS 上執行 `xcodegen generate` 產生 TailDesk.xcodeproj）
+# 沒有 Mac 也沒關係：.github/workflows/build.yml 會在 GitHub 的 macOS 機器上自動編譯出未簽名 IPA，
+# 再用 SideStore 安裝即可（SideStore 會用你的 Apple ID 重新簽名）。
+name: TailDesk
+options:
+  bundleIdPrefix: com.taildesk
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+
+targets:
+  TailDesk:
+    type: application
+    platform: iOS
+    sources:
+      - path: TailDesk
+      # 與 Host 內建網頁共用同一份客戶端，以資料夾形式打包進 App（Bundle 內的 web/）
+      - path: ../web
+        type: folder
+        buildPhase: resources
+    info:
+      path: TailDesk/Info.plist
+      properties:
+        CFBundleDisplayName: TailDesk
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: true
+        UIRequiresFullScreen: false
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Host 走 ws://（Tailscale 已是 WireGuard 端對端加密），需允許非 HTTPS 連線
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsArbitraryLoadsInWebContent: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: TailDesk 需要連線到你的電腦以進行遠端控制。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.taildesk.app
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        # 不簽名：交給 SideStore / AltStore 安裝時簽
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+
+schemes:
+  TailDesk:
+    build:
+      targets:
+        TailDesk: all
+    run:
+      config: Debug
+    archive:
+      config: Release
