@@ -426,7 +426,7 @@ const MOVE_THRESHOLD = 9;
 const T = {
   mode: 'none',     // none | one | two | three | ignore
   start: null, last: null, startTime: 0, moved: false,
-  longTimer: 0, longArmed: false, dragging: false,
+  longTimer: 0, downTimer: 0, longArmed: false, dragging: false,
   d0: 0, dLast: 0, c0: null, cLast: null, scale0: 1, ox0: 0, oy0: 0,
   maxTouches: 0,
   lastTap: null,    // { time, x, y, rx, ry } 用於雙擊對齊
@@ -461,8 +461,12 @@ function onTouchStart(e) {
     T.dragging = false;
     clearTimeout(T.longTimer);
     T.longTimer = setTimeout(onLongPress, LONG_PRESS_MS);
+    clearTimeout(T.downTimer);
+    // 直接點模式：按下＝左鍵按下（稍等一下，避免雙指手勢誤按）
+    if (prefs.mouseMode === 'direct') T.downTimer = setTimeout(directDown, DIRECT_DOWN_DELAY);
   } else if (n === 2) {
     clearTimeout(T.longTimer);
+    clearTimeout(T.downTimer);
     if (T.dragging) { button(0, false); T.dragging = false; }
     const [a, b] = [e.touches[0], e.touches[1]];
     T.mode = 'two';
@@ -483,10 +487,22 @@ function onLongPress() {
   ripple(T.start.x, T.start.y);
   native('haptic', 'medium');
   if (navigator.vibrate) navigator.vibrate(25);
-  if (prefs.mouseMode === 'direct') {
-    const r = toRemote(T.start.x, T.start.y);
-    moveTo(r.x, r.y);
-  }
+}
+
+const DIRECT_DOWN_DELAY = 70;
+/** 直接點模式：移到手指位置並按下左鍵（連點位置相近時對齊，讓 Windows 判定雙擊） */
+function directDown() {
+  clearTimeout(T.downTimer);
+  if (T.mode !== 'one' || T.dragging) return;
+  const now = performance.now();
+  const pt = T.start;
+  let r = toRemote(pt.x, pt.y);
+  const lt = T.lastTap;
+  if (lt && now - lt.time < 450 && Math.hypot(pt.x - lt.x, pt.y - lt.y) < 30) r = { x: lt.rx, y: lt.ry };
+  T.lastTap = { time: now, x: pt.x, y: pt.y, rx: r.x, ry: r.y };
+  moveTo(r.x, r.y);
+  button(0, true);
+  T.dragging = true;
 }
 
 function onTouchMove(e) {
@@ -499,7 +515,9 @@ function onTouchMove(e) {
       if (Math.hypot(p.x - T.start.x, p.y - T.start.y) < MOVE_THRESHOLD) return;
       T.moved = true;
       clearTimeout(T.longTimer);
-      if (T.longArmed) {
+      if (prefs.mouseMode === 'direct') {
+        directDown(); // 滑動 → 左鍵按著拖曳
+      } else if (T.longArmed) {
         // 長按後移動 → 按住左鍵拖曳
         T.dragging = true;
         button(0, true);
@@ -564,7 +582,14 @@ function onTouchEnd(e) {
   const remaining = e.touches.length;
   const dt = performance.now() - T.startTime;
 
-  if (T.mode === 'one') {
+  if (T.mode === 'one' && prefs.mouseMode === 'direct') {
+    clearTimeout(T.longTimer);
+    if (!T.dragging && !T.moved) directDown(); // 很快的輕點：計時器還沒觸發
+    if (T.dragging) button(0, false);
+    if (T.longArmed && !T.moved) click(1); // 按住不動再放開 → 右鍵
+    T.dragging = false;
+    T.mode = remaining ? 'ignore' : 'none';
+  } else if (T.mode === 'one') {
     clearTimeout(T.longTimer);
     if (T.dragging) {
       button(0, false);
