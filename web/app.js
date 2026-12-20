@@ -121,6 +121,7 @@ function disconnect() {
   S.everAuthed = false;
   S.wantMonitor = false;
   closeKeyboard();
+  VK.close();
   showUI(false);
   setStatus(null);
   showLogin();
@@ -261,12 +262,14 @@ function setSize(w, h) {
 // ───────────────────────── 檢視（縮放 / 平移） ─────────────────────────
 function viewport() {
   const vv = window.visualViewport;
-  return { w: vv ? vv.width : innerWidth, h: vv ? vv.height : innerHeight };
+  const kbh = S.vkOpen ? $('#vkbd').offsetHeight : 0; // 自訂鍵盤蓋住的高度
+  return { w: vv ? vv.width : innerWidth, h: (vv ? vv.height : innerHeight) - kbh };
 }
 
 function fit() {
   if (!S.w) return;
-  const v = viewport();
+  const vv = window.visualViewport; // 以整個螢幕計算縮放（自訂鍵盤打開時只平移、不縮小）
+  const v = { w: vv ? vv.width : innerWidth, h: vv ? vv.height : innerHeight };
   S.fitScale = Math.min(v.w / S.w, v.h / S.h);
   S.scale = S.fitScale;
   S.userZoomed = false;
@@ -317,7 +320,8 @@ function onViewportChange() {
   if (!S.w) return;
   if (!S.userZoomed && !S.kbdOpen) fit();
   else { clampView(); applyView(); }
-  if (S.kbdOpen) ensureCursorVisible();
+  if (S.kbdOpen || S.vkOpen) ensureCursorVisible();
+  placeFab();
 }
 window.addEventListener('resize', onViewportChange);
 if (window.visualViewport) window.visualViewport.addEventListener('resize', onViewportChange);
@@ -509,7 +513,7 @@ function onTouchMove(e) {
       const accel = 1 + Math.min(2.5, v / 14); // 移動越快倍率越高
       const k = (prefs.speed * accel) / S.scale * 0.6;
       moveTo(S.cx + dx * k, S.cy + dy * k);
-      if (S.userZoomed || S.kbdOpen) ensureCursorVisible();
+      if (S.userZoomed || S.kbdOpen || S.vkOpen) ensureCursorVisible();
     } else {
       const r = toRemote(p.x, p.y);
       moveTo(r.x, r.y);
@@ -585,7 +589,7 @@ function onTouchEnd(e) {
     T.mode = remaining ? 'ignore' : 'none';
   } else if (T.mode === 'three') {
     if (remaining === 0) {
-      if (!T.moved && dt < 450) toggleKeyboard();
+      if (!T.moved && dt < 450) VK.toggle();
       T.mode = 'none';
     }
   } else if (T.mode === 'ignore' && remaining === 0) {
@@ -752,6 +756,190 @@ kb.addEventListener('keydown', (e) => {
   }
 });
 
+// ───────────────── 自訂螢幕鍵盤（類似 Chrome 遠端桌面：送實體按鍵，中文由電腦的輸入法處理） ─────────────────
+const VK = (() => {
+  const el = $('#vkbd');
+  const k = (c, l, w = 1, x = {}) => ({ c, l, w, ...x });
+  const letters = (s) => s.split(' ').map((ch) => k('Key' + ch.toUpperCase(), ch));
+  const SYM = {
+    Minus: ['-', '_'], Equal: ['=', '+'], BracketLeft: ['[', '{'], BracketRight: [']', '}'], Backslash: ['\\', '|'],
+    Semicolon: [';', ':'], Quote: ["'", '"'], Backquote: ['`', '~'], Comma: [',', '<'], Period: ['.', '>'], Slash: ['/', '?'],
+  };
+  const sym = (c) => k(c, SYM[c][0], 1, { s: SYM[c][1] });
+  const digits = '1234567890'.split('').map((d, i) => k('Digit' + d, d, 1, { s: '!@#$%^&*()'[i] }));
+  const gap = (w) => ({ t: 'gap', w });
+  const mod = (c, l, w) => ({ t: 'mod', c, l, w });
+  const layerKey = (to, l) => ({ t: 'layer', to, l, w: 1.3 });
+  const SHIFT = mod('ShiftLeft', '⇧', 1.4);
+  const BSP = k('Backspace', '⌫', 1.4, { r: 1 });
+  const ENTER = k('Enter', '⏎', 1.6, { cls: 'enter' });
+  const mods3 = [mod('ControlLeft', 'Ctrl', 1.15), mod('MetaLeft', '⊞', 1.05), mod('AltLeft', 'Alt', 1.15)];
+  const bottom = (lk) => [lk, ...mods3, k('Space', '', 3.4, { r: 1 }), { t: 'ime', l: '中/英', w: 1.2 }, ENTER];
+  const TOP = [k('Escape', 'Esc'), k('Tab', 'Tab'), { t: 'layer', to: 'fn', l: 'Fn' },
+    k('ArrowLeft', '←', 1, { r: 1 }), k('ArrowUp', '↑', 1, { r: 1 }), k('ArrowDown', '↓', 1, { r: 1 }),
+    k('ArrowRight', '→', 1, { r: 1 }), { t: 'hide', l: '⌨▾' }];
+  const LAYERS = {
+    abc: [
+      letters('q w e r t y u i o p'),
+      [gap(0.5), ...letters('a s d f g h j k l'), gap(0.5)],
+      [SHIFT, ...letters('z x c v b n m'), BSP],
+      bottom(layerKey('num', '?123')),
+    ],
+    num: [
+      digits,
+      ['Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote', 'Backquote'].map(sym),
+      [SHIFT, ...['Comma', 'Period', 'Slash'].map(sym), k('Delete', 'Del', 1.2, { r: 1 }), BSP],
+      bottom(layerKey('abc', 'ABC')),
+    ],
+    fn: [
+      [1, 2, 3, 4, 5, 6].map((n) => k('F' + n, 'F' + n)),
+      [7, 8, 9, 10, 11, 12].map((n) => k('F' + n, 'F' + n)),
+      [k('Insert', 'Ins'), k('Home', 'Home'), k('PageUp', 'PgUp'), k('Delete', 'Del', 1, { r: 1 }),
+        k('End', 'End'), k('PageDown', 'PgDn'), k('PrintScreen', 'PrtSc')],
+      [layerKey('abc', 'ABC'), ...mods3, { ...SHIFT, w: 1.2 }, { t: 'ios', l: '📱 iOS 輸入', w: 2.6 }, ENTER],
+    ],
+  };
+
+  const st = { open: false, layer: 'abc', mods: new Map(), modTapAt: {}, held: new Map() };
+  const shiftOn = () => st.mods.has('ShiftLeft') || S.mods.has('ShiftLeft');
+
+  function keyHtml(d) {
+    const b = document.createElement('button');
+    b.className = 'vk';
+    b.style.flexGrow = d.w || 1;
+    b._def = d;
+    if (d.t === 'gap') { b.classList.add('gap'); return b; }
+    if (d.t) b.classList.add('act');
+    if (d.cls) b.classList.add(d.cls);
+    if (d.t === 'mod') {
+      const m = st.mods.get(d.c);
+      if (m === 1) b.classList.add('once');
+      if (m === 2) b.classList.add('lock');
+    }
+    if (d.t === 'layer' && d.to === st.layer) b.classList.add('once');
+    let label = d.l;
+    if (!d.t && /^Key/.test(d.c) && shiftOn()) label = label.toUpperCase();
+    if (d.s) {
+      if (shiftOn()) label = d.s;
+      else { const a = document.createElement('span'); a.className = 'alt'; a.textContent = d.s; b.appendChild(a); }
+    }
+    b.appendChild(document.createTextNode(label));
+    return b;
+  }
+
+  function render() {
+    el.innerHTML = '';
+    const inner = document.createElement('div');
+    inner.className = 'vk-in';
+    [TOP, ...LAYERS[st.layer]].forEach((row, i) => {
+      const r = document.createElement('div');
+      r.className = 'vk-row' + (i === 0 ? ' top' : '');
+      row.forEach((d) => r.appendChild(keyHtml(d)));
+      inner.appendChild(r);
+    });
+    el.appendChild(inner);
+  }
+
+  function relayout() {
+    document.documentElement.style.setProperty('--kbh', st.open ? el.offsetHeight + 'px' : '0px');
+    if (!S.w) return;
+    if (st.open) { clampView(); applyView(); ensureCursorVisible(); }
+    else if (!S.userZoomed) fit();
+    else { clampView(); applyView(); }
+    placeFab();
+  }
+
+  function open() {
+    if (S.kbdOpen) closeKeyboard();
+    $('#keysPanel').hidden = true;
+    $('#settingsPanel').hidden = true;
+    st.open = true;
+    S.vkOpen = true;
+    render();
+    el.hidden = false;
+    $('#btnKbd').classList.add('on');
+    updateButtons();
+    relayout();
+  }
+  function close() {
+    if (!st.open) return;
+    releaseAllHeld();
+    st.open = false;
+    S.vkOpen = false;
+    el.hidden = true;
+    $('#btnKbd').classList.remove('on');
+    relayout();
+  }
+
+  function activeMods() { return [...new Set([...st.mods.keys(), ...S.mods])]; }
+
+  function down(d, pid) {
+    const mods = activeMods();
+    mods.forEach((m) => keyEvent(m, true));
+    keyEvent(d.c, true);
+    const h = { c: d.c, mods, timer: 0 };
+    if (d.r) {
+      // 按住重複（Windows 不會替注入的按鍵自動重複，所以由這裡送）
+      h.timer = setTimeout(function rep() { keyEvent(d.c, true); h.timer = setTimeout(rep, 45); }, 420);
+    }
+    st.held.set(pid, h);
+  }
+  function up(pid) {
+    const h = st.held.get(pid);
+    if (!h) return;
+    st.held.delete(pid);
+    clearTimeout(h.timer);
+    keyEvent(h.c, false);
+    [...h.mods].reverse().forEach((m) => keyEvent(m, false));
+    // 單次修飾鍵用過就放開；鎖定（連點兩下）的保留
+    let changed = false;
+    for (const [m, v] of st.mods) if (v === 1) { st.mods.delete(m); changed = true; }
+    if (S.mods.size) { clearMods(); changed = true; }
+    if (changed) render();
+  }
+  function releaseAllHeld() { [...st.held.keys()].forEach(up); }
+
+  function tapMod(c) {
+    const now = performance.now();
+    const cur = st.mods.get(c) || 0;
+    if (cur === 0) st.mods.set(c, 1);
+    else if (cur === 1 && now - (st.modTapAt[c] || 0) < 400) st.mods.set(c, 2);
+    else st.mods.delete(c);
+    st.modTapAt[c] = now;
+    render();
+  }
+
+  el.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const b = e.target.closest('.vk');
+    if (!b || !b._def || b._def.t === 'gap') return;
+    const d = b._def;
+    native('haptic', 'light');
+    b.classList.add('down');
+    b._pid = e.pointerId;
+    if (!d.t) down(d, e.pointerId);
+    else if (d.t === 'mod') tapMod(d.c);
+  });
+  const onUp = (e) => {
+    up(e.pointerId);
+    const b = [...el.querySelectorAll('.vk.down')].find((x) => x._pid === e.pointerId);
+    if (!b) return;
+    b.classList.remove('down');
+    const d = b._def;
+    if (e.type !== 'pointerup') return;
+    if (d.t === 'layer') { st.layer = st.layer === d.to && d.to === 'fn' ? 'abc' : d.to; render(); relayout(); }
+    else if (d.t === 'hide') close();
+    else if (d.t === 'ime') { keyEvent('ShiftLeft', true); keyEvent('ShiftLeft', false); } // 微軟注音：單按 Shift 切換中英
+    else if (d.t === 'ios') { close(); openKeyboard(); }
+  };
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+
+  return { open, close, toggle: () => (st.open ? close() : open()), isOpen: () => st.open, release: releaseAllHeld };
+})();
+
 // ───────────────────────── UI ─────────────────────────
 function onTap(el, fn) {
   // 用 touchstart/touchend 並 preventDefault：按按鈕不會讓鍵盤收起
@@ -806,21 +994,63 @@ onTap($('#btnMouse'), () => {
   savePrefs(); updateButtons();
   toast(prefs.mouseMode === 'trackpad' ? '觸控板模式：手指移動游標，輕點＝點擊' : '直接點擊模式：點哪裡就按哪裡');
 });
-onTap($('#pinchFab'), () => {
+function placeFab() {
+  const fab = $('#pinchFab');
+  if (!prefs.fabPos) { fab.style.left = fab.style.top = ''; return; }
+  const v = viewport(), s = 58, m = 6;
+  const x = Math.max(m, Math.min(v.w - s - m, prefs.fabPos.x * innerWidth - s / 2));
+  const y = Math.max(m, Math.min(v.h - s - m, prefs.fabPos.y * innerHeight - s / 2));
+  fab.style.left = x + 'px'; fab.style.top = y + 'px';
+  fab.style.right = 'auto'; fab.style.bottom = 'auto';
+}
+// 「滾輪 / 縮放」按鈕：輕點切換，拖曳可移動位置（會記住）
+function bindFab(fab, onClick) {
+  let start = null, dragging = false;
+  fab.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false });
+  fab.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    start = { x: e.clientX, y: e.clientY };
+    dragging = false;
+    fab.setPointerCapture(e.pointerId);
+    fab.classList.add('pressed');
+  });
+  fab.addEventListener('pointermove', (e) => {
+    if (!start) return;
+    if (!dragging && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8) dragging = true;
+    if (dragging) {
+      prefs.fabPos = { x: e.clientX / innerWidth, y: e.clientY / innerHeight };
+      placeFab();
+    }
+  });
+  const end = (e) => {
+    if (!start) return;
+    fab.classList.remove('pressed');
+    const wasDrag = dragging;
+    start = null; dragging = false;
+    if (wasDrag) savePrefs();
+    else if (e.type === 'pointerup') onClick();
+  };
+  fab.addEventListener('pointerup', end);
+  fab.addEventListener('pointercancel', end);
+}
+placeFab();
+bindFab($('#pinchFab'), () => {
   prefs.pinchMode = prefs.pinchMode === 'scroll' ? 'zoom' : 'scroll';
   savePrefs(); updateButtons();
   native('haptic', 'light');
   toast(prefs.pinchMode === 'zoom' ? '雙指：縮放 / 移動畫面' : '雙指：張開＝滾輪上、收合＝滾輪下');
 });
-onTap($('#btnKbd'), toggleKeyboard);
+onTap($('#btnKbd'), () => VK.toggle());
 onTap($('#btnKeys'), () => {
   $('#keysPanel').hidden = !$('#keysPanel').hidden;
   $('#settingsPanel').hidden = true;
+  VK.close();
   updateButtons();
 });
 onTap($('#btnSettings'), () => {
   $('#settingsPanel').hidden = !$('#settingsPanel').hidden;
   $('#keysPanel').hidden = true;
+  VK.close();
   updateButtons();
 });
 onTap($('#btnFit'), () => { fit(); toast('適應畫面'); });
@@ -867,6 +1097,7 @@ onTap($('#sRelease'), () => { send({ t: 'release_all' }); clearMods(); toast('�
 // 背景 / 前景
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    VK.release();
     send({ t: 'release_all' });
   } else if (S.everAuthed && !S.authed && !S.manualClose && S.target) {
     S.retry = 0;

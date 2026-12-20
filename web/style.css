@@ -147,3 +147,31 @@ input:focus { border-color: var(--accent); }
   .sheet { left: 50%; right: auto; width: 640px; transform: translateX(-50%); border-radius: 16px 16px 0 0; border: 1px solid var(--line); }
 }
 .krow button.warn { color: #fca5a5; border-color: rgba(239, 68, 68, .45); }
+
+/* ── 自訂螢幕鍵盤（類 Chrome 遠端桌面） ── */
+#vkbd {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 14;
+  padding: 6px calc(4px + var(--sar)) calc(6px + var(--sab)) calc(4px + var(--sal));
+  background: #15191e; border-top: 1px solid var(--line);
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+#vkbd[hidden] { display: none; }
+#vkbd .vk-in { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
+.vk-row { display: flex; gap: 5px; height: clamp(30px, 6vh, 48px); }
+.vk-row.top { height: clamp(26px, 4.8vh, 40px); }
+.vk {
+  flex: 1 1 0; min-width: 0; padding: 0; position: relative; border: 0; border-radius: 6px;
+  background: #3b4048; color: #fff; font: 500 clamp(14px, 2.3vh, 20px)/1 -apple-system, "Segoe UI", sans-serif;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .6); -webkit-tap-highlight-color: transparent;
+}
+.vk.act, .vk-row.top .vk { background: #262b31; font-size: clamp(12px, 1.9vh, 16px); }
+.vk.enter { background: #2f5fb3; }
+.vk.down { background: #7a828e !important; }
+.vk.once { background: var(--accent) !important; }
+.vk.lock { background: #1e40af !important; box-shadow: inset 0 -3px 0 #93c5fd; }
+.vk.gap { visibility: hidden; }
+.vk .alt { position: absolute; top: 2px; left: 4px; font-size: 10px; color: #9aa3ad; }
+#pinchFab { bottom: calc(20px + var(--sab) + var(--kbh, 0px)); touch-action: none; }
+#pinchFab.pressed { transform: scale(.92); }
+#toast { bottom: calc(90px + var(--sab) + var(--kbh, 0px)); }
+#cursor { filter: drop-shadow(0 1px 1px rgba(0,0,0,.45)); }
