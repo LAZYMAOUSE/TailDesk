@@ -68,10 +68,13 @@ jobs:
     needs: [windows, ios]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
+      - name: 產生 SideStore 來源 JSON
+        run: python3 scripts/make_source.py "${GITHUB_REF_NAME}" out/TailDesk.ipa out/sidestore.json
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*

@@ -88,8 +88,12 @@ taildesk-host.exe --port 47300
 
 ### 2a. iPhone / iPad — App（SideStore）
 
-1. 取得 `TailDesk.ipa`（見下方「編譯 iOS App」，GitHub Actions 會自動產生）
-2. 在 SideStore 按「＋」選擇 IPA 安裝（SideStore 會用你的 Apple ID 簽名，免費帳號 7 天需重新整理）
+1. SideStore →「Sources」→「＋」加入來源（永遠指向最新版）：
+   ```
+   https://github.com/LAZYMAOUSE/TailDesk/releases/latest/download/sidestore.json
+   ```
+   之後在來源裡就能安裝 / 更新 TailDesk。也可以直接從 [Releases](https://github.com/LAZYMAOUSE/TailDesk/releases) 下載 `TailDesk.ipa` 用 SideStore 開啟。
+2. SideStore 會用你的 Apple ID 簽名（免費帳號 7 天需重新整理）
 3. 手機開啟 Tailscale App 並連線
 4. 打開 TailDesk →「＋ 新增主機」→ 位址填 `100.x.y.z` 或 MagicDNS 名稱、填密碼 → 點主機連線
 
