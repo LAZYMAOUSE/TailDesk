@@ -64,6 +64,8 @@ pub enum HostMsg {
     Size { w: u32, h: u32 },
     /// 螢幕清單（由左到右排序）與目前選擇（-1 = 全部）
     Monitors { list: Vec<MonitorInfo>, current: i32 },
+    /// 電腦游標的形狀改變。id = 游標代碼；data = RGBA 像素（base64），同一個 id 只在第一次附上
+    Cursor { id: i64, w: u32, h: u32, hx: i32, hy: i32, data: Option<String> },
     Error { msg: String },
 }
 

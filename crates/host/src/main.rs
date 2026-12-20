@@ -16,6 +16,7 @@ mod log;
 
 mod capture;
 mod config;
+mod cursor;
 mod desktop;
 mod encode;
 mod input;

@@ -142,6 +142,15 @@
   <label>觸控板速度 <span id="spVal"></span><input type="range" id="sSpeed" min="0.4" max="4" step="0.1"></label>
   <label>滾動速度 <span id="scVal"></span><input type="range" id="sScroll" min="0.2" max="4" step="0.1"></label>
   <label class="check"><input type="checkbox" id="sNatural"> 自然捲動（手指往下＝內容往下）</label>
+  <label>鍵盤「中/英」鍵送出
+    <select id="sImeKey">
+      <option value="ShiftRight">右 Shift（微軟注音預設可用）</option>
+      <option value="ShiftLeft">左 Shift</option>
+      <option value="ControlLeft+Space">Ctrl + Space</option>
+      <option value="MetaLeft+Space">Win + Space（切換輸入法）</option>
+      <option value="AltLeft+Backquote">Alt + `（日文輸入法）</option>
+    </select>
+  </label>
   <div class="row">
     <button id="sRefresh" class="ghost">重新整理畫面</button>
     <button id="sRelease" class="ghost">放開所有按鍵</button>
@@ -149,14 +158,14 @@
   <details class="help">
     <summary>手勢說明</summary>
     <ul>
-      <li>單指輕點：左鍵</li>
-      <li>單指長按後放開：右鍵</li>
-      <li>單指長按後移動：按住左鍵拖曳</li>
+      <li>【直接點】手指按下＝左鍵按下，滑動＝左鍵按著拖曳，按住不動再放開＝右鍵</li>
+      <li>【觸控板】單指輕點＝左鍵，長按後放開＝右鍵，長按後移動＝拖曳</li>
       <li>雙指輕點：右鍵</li>
       <li>雙指【滾輪模式】張開＝滾輪往上、收合＝滾輪往下；雙指上下滑也能捲動</li>
       <li>雙指【縮放模式】張開/收合＝放大/縮小畫面，雙指拖曳＝移動畫面</li>
       <li>右下角圓鈕：一鍵切換 滾輪 ⇄ 縮放</li>
       <li>三指輕點：開關鍵盤</li>
+      <li>鍵盤「中/英」：切換電腦輸入法的中英文；沒反應請在上方改用別的按鍵</li>
     </ul>
   </details>
 </div>

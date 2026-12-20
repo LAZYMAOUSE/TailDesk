@@ -172,6 +172,8 @@ fn capture_loop(
     let mut waiting_since: Option<Instant> = None;
     let mut scratch = Vec::new();
     let mut fail_logged = false;
+    let mut cur_id: i64 = -1;
+    let mut sent_shapes = std::collections::HashSet::<i64>::new();
 
     'outer: loop {
         let tick = Instant::now();
@@ -241,6 +243,23 @@ fn capture_loop(
             }
             prev.clear();
             prev_area = Some(rect);
+        }
+
+        // 游標形狀改變：送出新圖案（同一個形狀只傳一次，客戶端會快取）
+        let id = crate::cursor::current();
+        if id != cur_id {
+            cur_id = id;
+            let msg = if id == 0 {
+                HostMsg::Cursor { id: 0, w: 0, h: 0, hx: 0, hy: 0, data: None }
+            } else if let Some(s) = crate::cursor::shape(id) {
+                let data = sent_shapes.insert(id).then(|| crate::cursor::base64(&s.rgba));
+                HostMsg::Cursor { id, w: s.w, h: s.h, hx: s.hx, hy: s.hy, data }
+            } else {
+                HostMsg::Cursor { id: -1, w: 0, h: 0, hx: 0, hy: 0, data: None }
+            };
+            if out.blocking_send(json(&msg)).is_err() {
+                break;
+            }
         }
 
         let rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);

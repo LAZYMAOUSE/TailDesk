@@ -88,6 +88,7 @@ async fn run(
                         }
                         Ok(HostMsg::Size { w, h }) => { let _ = ev.send(NetEvent::Size { w, h }); }
                         Ok(HostMsg::Monitors { list, current }) => { let _ = ev.send(NetEvent::Monitors { count: list.len(), current }); }
+                        Ok(HostMsg::Cursor { .. }) => {}
                         Ok(HostMsg::Error { msg }) => eprintln!("host: {msg}"),
                         Err(_) => {}
                     },

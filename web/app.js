@@ -32,6 +32,7 @@ const store = {
 const prefs = Object.assign({
   mouseMode: IS_TOUCH ? 'trackpad' : 'direct', // trackpad | direct
   pinchMode: 'scroll',                          // scroll | zoom
+  imeKey: 'ShiftRight',                         // 鍵盤「中/英」鍵送出的按鍵
   speed: 1.6,
   scrollSpeed: 1.0,
   natural: true,
@@ -160,6 +161,9 @@ function onHostMsg(m) {
       break;
     case 'size':
       setSize(m.w, m.h);
+      break;
+    case 'cursor':
+      setCursorShape(m);
       break;
     case 'monitors':
       S.monitors = m.list.length;
@@ -292,7 +296,38 @@ function applyView() {
 }
 
 function drawCursor() {
-  cursorEl.style.transform = `translate(${S.ox + S.cx * S.scale}px,${S.oy + S.cy * S.scale}px)`;
+  const o = S.curOff || { x: 0, y: 0 };
+  cursorEl.style.transform = `translate(${S.ox + S.cx * S.scale - o.x}px,${S.oy + S.cy * S.scale - o.y}px)`;
+}
+
+// 顯示電腦真正的游標圖案（I 形、手指、自訂游標…）；收不到時用內建箭頭
+const cursorCache = new Map();
+const CURSOR_PX = 32; // 一般 100% 縮放的游標格子大小；高 DPI 的大游標縮到這個大小
+function setCursorShape(m) {
+  const svg = cursorEl.querySelector('svg');
+  let img = cursorEl.querySelector('img');
+  if (m.id === 0) { cursorEl.style.visibility = 'hidden'; return; } // 電腦隱藏了游標
+  cursorEl.style.visibility = '';
+  if (m.data && !cursorCache.has(m.id)) {
+    const bin = atob(m.data);
+    const px = new Uint8ClampedArray(bin.length);
+    for (let i = 0; i < bin.length; i++) px[i] = bin.charCodeAt(i);
+    const cv = document.createElement('canvas');
+    cv.width = m.w; cv.height = m.h;
+    cv.getContext('2d').putImageData(new ImageData(px, m.w, m.h), 0, 0);
+    cursorCache.set(m.id, { url: cv.toDataURL(), w: m.w, h: m.h, hx: m.hx, hy: m.hy });
+  }
+  const c = cursorCache.get(m.id);
+  if (!c) { if (img) img.hidden = true; svg.style.display = ''; S.curOff = null; drawCursor(); return; }
+  if (!img) { img = document.createElement('img'); img.alt = ''; cursorEl.appendChild(img); }
+  const k = Math.min(1, CURSOR_PX / Math.max(c.w, c.h));
+  img.src = c.url;
+  img.style.width = c.w * k + 'px';
+  img.style.height = c.h * k + 'px';
+  img.hidden = false;
+  svg.style.display = 'none';
+  S.curOff = { x: c.hx * k, y: c.hy * k };
+  drawCursor();
 }
 
 function toRemote(clientX, clientY) {
@@ -956,7 +991,7 @@ const VK = (() => {
     if (e.type !== 'pointerup') return;
     if (d.t === 'layer') { st.layer = st.layer === d.to && d.to === 'fn' ? 'abc' : d.to; render(); relayout(); }
     else if (d.t === 'hide') close();
-    else if (d.t === 'ime') { keyEvent('ShiftLeft', true); keyEvent('ShiftLeft', false); } // 微軟注音：單按 Shift 切換中英
+    else if (d.t === 'ime') combo((prefs.imeKey || 'ShiftRight').split('+')); // 微軟注音：單按 Shift 切換中英
     else if (d.t === 'ios') { close(); openKeyboard(); }
   };
   window.addEventListener('pointerup', onUp);
@@ -1115,6 +1150,8 @@ bindRange('#sFps', '#fVal', 'fps', (v) => v, () => send({ t: 'config', fps: pref
 bindRange('#sSpeed', '#spVal', 'speed', (v) => v.toFixed(1) + 'x');
 bindRange('#sScroll', '#scVal', 'scrollSpeed', (v) => v.toFixed(1) + 'x');
 $('#sNatural').checked = prefs.natural;
+$('#sImeKey').value = prefs.imeKey || 'ShiftRight';
+$('#sImeKey').addEventListener('change', (e) => { prefs.imeKey = e.target.value; savePrefs(); });
 $('#sNatural').addEventListener('change', (e) => { prefs.natural = e.target.checked; savePrefs(); });
 onTap($('#sRefresh'), () => { send({ t: 'refresh' }); toast('已要求完整畫面'); });
 onTap($('#sRelease'), () => { send({ t: 'release_all' }); clearMods(); toast('已放開所有按鍵'); });
