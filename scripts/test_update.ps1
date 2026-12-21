@@ -21,7 +21,7 @@ function Wait-Until($what, $sec, $cond) {
     for ($i = 0; $i -lt $sec; $i++) { if (& $cond) { Write-Host "OK  $what (${i}s)"; return }; Start-Sleep 1 }
     throw "逾時：$what"
 }
-function Log-Has($text) { [bool](Select-String $log -SimpleMatch $text -Quiet -ErrorAction SilentlyContinue) }
+function Log-Has($text) { [bool](Select-String -Path $log -Pattern $text -SimpleMatch -Encoding utf8 -Quiet -ErrorAction SilentlyContinue) }
 function Alive { try { (Invoke-WebRequest http://127.0.0.1:47300/ -TimeoutSec 3).StatusCode -eq 200 } catch { $false } }
 function Assert($what, $ok) { if (-not $ok) { throw "失敗：$what" }; Write-Host "OK  $what" }
 
@@ -38,7 +38,7 @@ try {
     Wait-Until '換回後可連線' 40 { Alive }
     Assert '安裝的是原本的版本' ((Hash $exe) -eq (Hash "$t\cur.exe"))
     Start-Sleep 12
-    Assert '不再重試壞掉的版本' ((Select-String $log -SimpleMatch '已下載 v98.0.0').Count -eq 1)
+    Assert '不再重試壞掉的版本' (@(Select-String -Path $log -Pattern '已下載 v98.0.0' -SimpleMatch -Encoding utf8).Count -eq 1)
 
     # 2. 有人連線時不更換
     $ws = [Net.WebSockets.ClientWebSocket]::new(); $none = [Threading.CancellationToken]::None
@@ -60,9 +60,10 @@ try {
     Assert '密碼不變' ((Get-Content "$data\host.json" -Raw | ConvertFrom-Json).password -eq 'ci-test-only')
 
     # 4. 完整移除
-    $null | & "$t\cur.exe" --uninstall
+    $null | & $exe --uninstall   # 從安裝位置執行，程式要能刪掉自己
     Assert '服務已移除' (-not (Get-Service TailDesk -ErrorAction SilentlyContinue))
-    Assert '檔案已刪除' (-not (Test-Path $inst) -and -not (Test-Path $data))
+    Assert '設定與紀錄已刪除' (-not (Test-Path $data))
+    Wait-Until '程式已刪除自己' 90 { -not (Test-Path $inst) }
 } finally {
     if (Test-Path $log) { Write-Host '--- host.log'; Get-Content $log -Encoding utf8 }
     Stop-Process -Id $web.Id

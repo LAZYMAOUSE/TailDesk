@@ -510,12 +510,13 @@ mod tests {
         assert!(std::fs::remove_file(&exe).is_err(), "執行中應該刪不掉");
         delete_after_exit(child.id(), &exe).unwrap();
         child.wait().unwrap();
-        for _ in 0..60 {
+        // CI 機器第一次啟動 PowerShell 可能很慢，所以等久一點
+        for _ in 0..240 {
             if !d.exists() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        panic!("沒有刪除 {}", d.display());
+        panic!("沒有刪除 {}（exe 還在：{}）", d.display(), exe.exists());
     }
 }
