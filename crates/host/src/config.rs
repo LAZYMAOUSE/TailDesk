@@ -25,6 +25,16 @@ fn user_path() -> PathBuf {
         .join("host.json")
 }
 
+/// 刪除主控台模式的設定檔。同資料夾的 viewer.json 屬於控制端，會保留；回傳刪不掉的檔案。
+pub fn remove_user_config() -> Option<PathBuf> {
+    let p = user_path();
+    let _ = std::fs::remove_file(&p);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::remove_dir(dir); // 只有空的才刪得掉
+    }
+    p.exists().then_some(p)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {

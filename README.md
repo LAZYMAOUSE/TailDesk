@@ -64,7 +64,7 @@
    - 沿用原本的密碼；設定檔改存在 `C:\ProgramData\TailDesk\host.json`，紀錄檔 `host.log`
 
    之後要改設定：`taildesk-host.exe --install --set-password 新密碼`（會自動重啟服務）。
-   查看密碼與網址：`taildesk-host.exe --info`。移除：`taildesk-host.exe --uninstall`。
+   查看密碼與網址：`taildesk-host.exe --info`。移除：`taildesk-host.exe --uninstall`（服務、程式、密碼設定、紀錄檔、防火牆規則一次刪乾淨；重裝後會產生新密碼）。
 
 3. 或者不安裝，直接執行 `taildesk-host.exe`（主控台模式，目前使用者權限），畫面會顯示連線網址與密碼：
    ```

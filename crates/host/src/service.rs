@@ -11,10 +11,11 @@
 //! ```
 
 use crate::{config, desktop, tlog};
+use anyhow::Context;
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -210,6 +211,10 @@ fn spawn_agent(exe: &Path, session: u32) -> anyhow::Result<Agent> {
 
 // ───────────────────────── 安裝 / 移除 ─────────────────────────
 
+const EXE_NAME: &str = "taildesk-host.exe";
+const SAS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+const SAS_VALUE: &str = "SoftwareSASGeneration";
+
 pub fn is_admin() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
@@ -264,7 +269,7 @@ fn stop_service_and_wait() {
 pub fn install(cfg: &config::Config) -> anyhow::Result<()> {
     let dir = install_dir();
     std::fs::create_dir_all(&dir)?;
-    let target = dir.join("taildesk-host.exe");
+    let target = dir.join(EXE_NAME);
     let current = std::env::current_exe()?;
 
     println!("① 停止舊的服務（若有）…");
@@ -298,9 +303,9 @@ pub fn install(cfg: &config::Config) -> anyhow::Result<()> {
     println!("⑤ 允許服務產生 Ctrl+Alt+Del（SoftwareSASGeneration = 3）");
     run(Command::new("reg").args([
         "add",
-        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        SAS_KEY,
         "/v",
-        "SoftwareSASGeneration",
+        SAS_VALUE,
         "/t",
         "REG_DWORD",
         "/d",
@@ -364,7 +369,77 @@ pub fn uninstall() -> anyhow::Result<()> {
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={FIREWALL_RULE}")])
         .output();
     println!("已移除防火牆規則");
-    println!("（設定檔保留在 {}，程式在 {}，可自行刪除）", config::system_dir().display(), install_dir().display());
+
+    // 只有仍是安裝時寫入的值（3）才刪，不動別人改過的設定
+    let sas = Command::new("reg").args(["query", SAS_KEY, "/v", SAS_VALUE]).output();
+    if sas.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == "0x3")) {
+        run(Command::new("reg").args(["delete", SAS_KEY, "/v", SAS_VALUE, "/f"]))?;
+        println!("已還原 Ctrl+Alt+Del 系統設定");
+    }
+
+    let mut left = remove_files(&config::system_dir(), &["host.json", "host.log"]);
+    left.extend(config::remove_user_config());
+    println!("已刪除密碼設定與紀錄檔");
+
+    // 程式：從安裝資料夾執行時無法刪除自己，交給背景程序等這個視窗關閉後再刪
+    let dir = install_dir();
+    let exe = dir.join(EXE_NAME);
+    let running_self = std::env::current_exe().is_ok_and(|me| same_file(&me, &exe));
+    if running_self {
+        delete_after_exit(std::process::id(), &exe)?;
+        println!("程式會在這個視窗關閉後自動刪除（{}）", dir.display());
+    } else {
+        left.extend(remove_files(&dir, &[EXE_NAME]));
+    }
+
+    if left.is_empty() {
+        println!("\n✅ TailDesk Host 已完整移除。");
+    } else {
+        println!("\n⚠ 以下項目沒有刪除，請自行確認：");
+        for p in &left {
+            println!("   {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// 刪除 `dir` 裡 TailDesk 自己的檔案，資料夾空了就一併刪除；回傳還留著的路徑。
+/// 不做遞迴刪除，資料夾裡若有別的檔案會保留。
+pub fn remove_files(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let mut left: Vec<PathBuf> = names
+        .iter()
+        .map(|n| dir.join(n))
+        .filter(|p| std::fs::remove_file(p).is_err() && p.exists())
+        .collect();
+    if left.is_empty() && std::fs::remove_dir(dir).is_err() && dir.exists() {
+        left.push(dir.to_path_buf());
+    }
+    left
+}
+
+/// 在背景等 `pid` 結束後刪除 `exe`，資料夾空了也一併刪除
+fn delete_after_exit(pid: u32, exe: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let quote = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    let dir = exe.parent().context("找不到程式所在的資料夾")?;
+    let script = format!(
+        "$e={}; $d={}; Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+         for ($i=0; $i -lt 40 -and (Test-Path -LiteralPath $e); $i++) {{ \
+         Remove-Item -LiteralPath $e -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 250 }}; \
+         try {{ [IO.Directory]::Delete($d) }} catch {{}}",
+        quote(exe),
+        quote(dir)
+    );
+    let sys32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    Command::new(sys32.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .current_dir(&sys32) // 不要佔住要刪的資料夾
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("無法啟動刪除程序")?;
     Ok(())
 }
 
@@ -390,4 +465,47 @@ fn run(cmd: &mut Command) -> anyhow::Result<()> {
         String::from_utf8_lossy(&out.stdout).trim()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("taildesk-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn remove_files_keeps_foreign_files() {
+        let d = temp("files");
+        std::fs::write(d.join("host.json"), "x").unwrap();
+        std::fs::write(d.join("other.txt"), "x").unwrap();
+        assert_eq!(remove_files(&d, &["host.json", "host.log"]), vec![d.clone()]);
+        assert!(!d.join("host.json").exists() && d.join("other.txt").exists());
+        std::fs::remove_file(d.join("other.txt")).unwrap();
+        assert!(remove_files(&d, &["host.json"]).is_empty());
+        assert!(!d.exists());
+        assert!(remove_files(&d, &["host.json"]).is_empty(), "資料夾本來就不存在也算乾淨");
+    }
+
+    /// 用執行中（被鎖住）的 exe 模擬「刪除自己」；資料夾名稱含空白與單引號
+    #[test]
+    fn deletes_running_exe_after_exit() {
+        let d = temp("self del's");
+        let exe = d.join(EXE_NAME);
+        std::fs::copy(r"C:\Windows\System32\ping.exe", &exe).unwrap();
+        let mut child = Command::new(&exe).args(["-n", "4", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        assert!(std::fs::remove_file(&exe).is_err(), "執行中應該刪不掉");
+        delete_after_exit(child.id(), &exe).unwrap();
+        child.wait().unwrap();
+        for _ in 0..60 {
+            if !d.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        panic!("沒有刪除 {}", d.display());
+    }
 }

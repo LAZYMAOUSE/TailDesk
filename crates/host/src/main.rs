@@ -3,7 +3,7 @@
 //! 執行方式：
 //! * `taildesk-host`              主控台模式（目前使用者權限，關掉視窗就結束）
 //! * `taildesk-host --install`    安裝成系統服務（SYSTEM 權限、開機自動啟動、可操作 UAC / 鎖定 / 登入畫面）
-//! * `taildesk-host --uninstall`  移除服務
+//! * `taildesk-host --uninstall`  完整移除（服務、程式、設定、紀錄檔、防火牆規則）
 //!
 //! 內部使用：`--service`（由服務管理員呼叫）、`--agent`（由服務在使用者工作階段啟動）
 //!
@@ -35,7 +35,7 @@ struct Args {
     /// 安裝成 Windows 服務（SYSTEM 權限，開機自動啟動，可操作 UAC / 鎖定 / 登入畫面）。重複執行可更新設定
     #[arg(long)]
     install: bool,
-    /// 移除 Windows 服務
+    /// 完整移除：服務、程式、密碼設定、紀錄檔、防火牆規則與系統設定
     #[arg(long)]
     uninstall: bool,
     /// 顯示目前設定（密碼、連線網址）
@@ -89,7 +89,12 @@ fn real_main(args: Args) -> anyhow::Result<()> {
     // ── 安裝 / 移除（需要系統管理員，會自動跳 UAC） ──
     if args.install || args.uninstall {
         if !service::is_admin() {
-            return service::relaunch_elevated();
+            service::relaunch_elevated()?;
+            // 提權後可能是另一個帳號，所以目前使用者的設定檔在這裡刪
+            if args.uninstall {
+                config::remove_user_config();
+            }
+            return Ok(());
         }
         config::set_system_mode(true);
         if args.uninstall {
