@@ -65,6 +65,9 @@ impl ViewerConfig {
 
 // ───────────────────────── 工作階段 ─────────────────────────
 
+/// 視窗最小尺寸：工具列會收成選單，所以可以縮得很小
+const MIN_WINDOW: [f32; 2] = [200.0, 120.0];
+
 struct Session {
     host: HostEntry,
     conn: net::Conn,
@@ -82,6 +85,8 @@ struct Session {
     wheel: Vec2,
     fullscreen: bool,
     show_bar: bool,
+    /// 完整工具列需要的寬度；視窗比它窄就收成「☰」選單
+    bar_width: f32,
     monitors: usize,
     monitor: i32,
     chose_monitor: bool,
@@ -109,6 +114,7 @@ impl Session {
             wheel: Vec2::ZERO,
             fullscreen: false,
             show_bar: true,
+            bar_width: 0.0,
             monitors: 1,
             monitor: 0,
             chose_monitor: false,
@@ -233,87 +239,91 @@ impl App {
 
     fn connect_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(12.0);
-            ui.heading("TailDesk 遠端桌面");
-            ui.label(egui::RichText::new("透過 Tailscale 直連你的電腦").weak());
-            ui.add_space(12.0);
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| self.connect_form(ui));
+        });
+    }
 
-            let mut connect_to = None;
-            let mut edit = None;
-            if self.cfg.hosts.is_empty() {
-                ui.label("尚未新增主機，請在下方新增。");
-            }
-            for (i, h) in self.cfg.hosts.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui.add_sized([260.0, 34.0], egui::Button::new(format!("🖥  {}", h.display()))).clicked() {
-                        connect_to = Some(h.clone());
-                    }
-                    ui.label(egui::RichText::new(taildesk_proto::normalize_addr(&h.addr)).weak());
-                    if ui.small_button("✏ 編輯").clicked() {
-                        edit = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = edit {
-                self.editing = Some(i);
-                self.form = self.cfg.hosts[i].clone();
-            }
+    fn connect_form(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        ui.heading("TailDesk 遠端桌面");
+        ui.label(egui::RichText::new("透過 Tailscale 直連你的電腦").weak());
+        ui.add_space(12.0);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.label(if self.editing.is_some() { "編輯主機" } else { "新增主機 / 快速連線" });
-            egui::Grid::new("form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                ui.label("名稱");
-                ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("例：家裡電腦").desired_width(260.0));
-                ui.end_row();
-                ui.label("位址");
-                ui.add(egui::TextEdit::singleline(&mut self.form.addr).hint_text("100.x.y.z 或 MagicDNS 名稱").desired_width(260.0));
-                ui.end_row();
-                ui.label("密碼");
-                let r = ui.add(egui::TextEdit::singleline(&mut self.form.password).password(true).desired_width(260.0));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.form.addr.trim().is_empty() {
-                    connect_to = Some(self.form.clone());
-                }
-                ui.end_row();
-            });
-            ui.add_space(6.0);
+        let mut connect_to = None;
+        let mut edit = None;
+        if self.cfg.hosts.is_empty() {
+            ui.label("尚未新增主機，請在下方新增。");
+        }
+        for (i, h) in self.cfg.hosts.iter().enumerate() {
             ui.horizontal(|ui| {
-                let valid = !self.form.addr.trim().is_empty();
-                if ui.add_enabled(valid, egui::Button::new("💾 儲存")).clicked() {
-                    match self.editing {
-                        Some(i) => self.cfg.hosts[i] = self.form.clone(),
-                        None => self.cfg.hosts.push(self.form.clone()),
-                    }
+                if ui.add_sized([260.0, 34.0], egui::Button::new(format!("🖥  {}", h.display()))).clicked() {
+                    connect_to = Some(h.clone());
+                }
+                ui.label(egui::RichText::new(taildesk_proto::normalize_addr(&h.addr)).weak());
+                if ui.small_button("✏ 編輯").clicked() {
+                    edit = Some(i);
+                }
+            });
+        }
+        if let Some(i) = edit {
+            self.editing = Some(i);
+            self.form = self.cfg.hosts[i].clone();
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.label(if self.editing.is_some() { "編輯主機" } else { "新增主機 / 快速連線" });
+        egui::Grid::new("form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("名稱");
+            ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("例：家裡電腦").desired_width(260.0));
+            ui.end_row();
+            ui.label("位址");
+            ui.add(egui::TextEdit::singleline(&mut self.form.addr).hint_text("100.x.y.z 或 MagicDNS 名稱").desired_width(260.0));
+            ui.end_row();
+            ui.label("密碼");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.form.password).password(true).desired_width(260.0));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.form.addr.trim().is_empty() {
+                connect_to = Some(self.form.clone());
+            }
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let valid = !self.form.addr.trim().is_empty();
+            if ui.add_enabled(valid, egui::Button::new("💾 儲存")).clicked() {
+                match self.editing {
+                    Some(i) => self.cfg.hosts[i] = self.form.clone(),
+                    None => self.cfg.hosts.push(self.form.clone()),
+                }
+                self.cfg.save();
+                self.form = HostEntry::default();
+                self.editing = None;
+            }
+            if ui.add_enabled(valid, egui::Button::new("▶ 連線")).clicked() {
+                connect_to = Some(self.form.clone());
+            }
+            if let Some(i) = self.editing {
+                if ui.button("🗑 刪除").clicked() {
+                    self.cfg.hosts.remove(i);
                     self.cfg.save();
                     self.form = HostEntry::default();
                     self.editing = None;
                 }
-                if ui.add_enabled(valid, egui::Button::new("▶ 連線")).clicked() {
-                    connect_to = Some(self.form.clone());
+                if ui.button("取消").clicked() {
+                    self.form = HostEntry::default();
+                    self.editing = None;
                 }
-                if let Some(i) = self.editing {
-                    if ui.button("🗑 刪除").clicked() {
-                        self.cfg.hosts.remove(i);
-                        self.cfg.save();
-                        self.form = HostEntry::default();
-                        self.editing = None;
-                    }
-                    if ui.button("取消").clicked() {
-                        self.form = HostEntry::default();
-                        self.editing = None;
-                    }
-                }
-            });
-            if !self.error.is_empty() {
-                ui.add_space(10.0);
-                ui.colored_label(Color32::from_rgb(248, 113, 113), &self.error);
-            }
-            self.update_ui(ui);
-            if let Some(h) = connect_to {
-                let ctx = ui.ctx().clone();
-                self.connect(&ctx, h);
             }
         });
+        if !self.error.is_empty() {
+            ui.add_space(10.0);
+            ui.colored_label(Color32::from_rgb(248, 113, 113), &self.error);
+        }
+        self.update_ui(ui);
+        if let Some(h) = connect_to {
+            let ctx = ui.ctx().clone();
+            self.connect(&ctx, h);
+        }
     }
 }
 
@@ -422,60 +432,81 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
     Outcome::Stay
 }
 
-fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
-    let ctx = ui.ctx().clone();
+/// 工具列的設定與按鍵；完整工具列與「☰」選單共用
+fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
+    ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
+    ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("FPS"));
+    if ui.button("套用").clicked() {
+        s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
+        cfg.save();
+    }
+    ui.separator();
+    if ui.button("Win").on_hover_text("按一下 Windows 鍵").clicked() {
+        tap_combo(s, &["MetaLeft"]);
+    }
+    if ui.button("Ctrl+Alt+Del").on_hover_text("需要 Host 以服務模式安裝").clicked() {
+        s.send(ClientMsg::CtrlAltDel);
+    }
+    if ui.button("工作管理員").clicked() {
+        tap_combo(s, &["ControlLeft", "ShiftLeft", "Escape"]);
+    }
+    if ui.button("📋 傳送剪貼簿文字").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
+        if let Some(text) = read_clipboard_text() {
+            s.send(ClientMsg::Text { s: text });
+        }
+    }
+    if s.monitors > 1 {
+        let label = if s.monitor < 0 { "🖵 全部螢幕".to_string() } else { format!("🖵 螢幕 {}/{}", s.monitor + 1, s.monitors) };
+        if ui.button(label).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
+            let next = if s.monitor < 0 { 0 } else if s.monitor + 1 >= s.monitors as i32 { -1 } else { s.monitor + 1 };
+            s.chose_monitor = true;
+            s.send(ClientMsg::SelectMonitor { index: next });
+        }
+    }
+    if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {
+        s.send(ClientMsg::Refresh);
+    }
+}
 
+/// 全螢幕與中斷：視窗再窄也直接看得到；`text` 為 false 時只顯示圖示
+fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, text: bool) -> Outcome {
+    let full = match (s.fullscreen, text) {
+        (true, true) => "🗗 視窗",
+        (true, false) => "🗗",
+        (false, true) => "⛶ 全螢幕",
+        (false, false) => "⛶",
+    };
+    if ui.button(full).on_hover_text("全螢幕 / 視窗（Ctrl+Alt+Enter）").clicked() {
+        s.fullscreen = !s.fullscreen;
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
+    }
+    if ui.button(if text { "✖ 中斷" } else { "✖" }).on_hover_text("中斷連線").clicked() {
+        s.release_all();
+        return Outcome::Back(String::new());
+    }
+    Outcome::Stay
+}
+
+fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     // ── 工具列 ──
     let mut outcome = Outcome::Stay;
     if s.show_bar {
         egui::Panel::top("bar").show(ui, |ui| {
+            let avail = ui.available_width();
+            let title = format!("🖥 {}", if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
             ui.horizontal(|ui| {
-                ui.label(format!("🖥 {}", if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() }));
-                ui.separator();
-                let mut q = cfg.quality;
-                if ui.add(egui::Slider::new(&mut q, 10..=95).text("畫質")).changed() {
-                    cfg.quality = q;
-                }
-                let mut f = cfg.fps;
-                ui.add(egui::Slider::new(&mut f, 5..=60).text("FPS"));
-                cfg.fps = f;
-                if ui.button("套用").clicked() {
-                    s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
-                    cfg.save();
-                }
-                ui.separator();
-                if ui.button("Win").on_hover_text("按一下 Windows 鍵").clicked() {
-                    tap_combo(s, &["MetaLeft"]);
-                }
-                if ui.button("Ctrl+Alt+Del").on_hover_text("需要 Host 以服務模式安裝").clicked() {
-                    s.send(ClientMsg::CtrlAltDel);
-                }
-                if ui.button("工作管理員").clicked() {
-                    tap_combo(s, &["ControlLeft", "ShiftLeft", "Escape"]);
-                }
-                if ui.button("📋 傳送剪貼簿文字").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
-                    if let Some(text) = read_clipboard_text() {
-                        s.send(ClientMsg::Text { s: text });
-                    }
-                }
-                if s.monitors > 1 {
-                    let label = if s.monitor < 0 { "🖵 全部螢幕".to_string() } else { format!("🖵 螢幕 {}/{}", s.monitor + 1, s.monitors) };
-                    if ui.button(label).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
-                        let next = if s.monitor < 0 { 0 } else if s.monitor + 1 >= s.monitors as i32 { -1 } else { s.monitor + 1 };
-                        s.chose_monitor = true;
-                        s.send(ClientMsg::SelectMonitor { index: next });
-                    }
-                }
-                if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {
-                    s.send(ClientMsg::Refresh);
-                }
-                if ui.button(if s.fullscreen { "🗗 視窗" } else { "⛶ 全螢幕" }).on_hover_text("Ctrl+Alt+Enter").clicked() {
-                    s.fullscreen = !s.fullscreen;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
-                }
-                if ui.button("✕ 中斷").clicked() {
-                    s.release_all();
-                    outcome = Outcome::Back(String::new());
+                if avail >= s.bar_width {
+                    ui.label(title);
+                    ui.separator();
+                    bar_tools(ui, s, cfg);
+                    outcome = bar_window_buttons(ui, s, true);
+                    s.bar_width = ui.min_rect().width();
+                } else {
+                    // 拉動滑桿時選單要留著，點到外面才關
+                    let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
+                    outcome = bar_window_buttons(ui, s, false);
+                    ui.add(egui::Label::new(title).truncate());
                 }
             });
         });
@@ -648,10 +679,73 @@ fn main() -> eframe::Result {
             .with_title("TailDesk")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon-256.png")).expect("圖示格式錯誤"))
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_min_inner_size(MIN_WINDOW),
         // Ctrl+C / Ctrl+V 等要原封不動傳到遠端
         clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native("TailDesk", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 跑幾個影格，回傳遠端畫面區域（黑底）與「✖ 中斷」按鈕的範圍
+    fn screen_area(ctx: &egui::Context, s: &mut Session, w: f32, h: f32) -> (Rect, Rect) {
+        let mut cfg = ViewerConfig::default();
+        let mut area = Rect::NOTHING;
+        let mut close = Rect::NOTHING;
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(w, h))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                session_ui(ui, s, &mut cfg);
+            });
+            out.textures_delta.clear();
+            for c in &out.shapes {
+                if let egui::Shape::Text(t) = &c.shape {
+                    if t.galley.text().starts_with('✖') {
+                        close = t.visual_bounding_rect();
+                    }
+                }
+                if let egui::Shape::Rect(r) = &c.shape {
+                    if r.fill == Color32::BLACK {
+                        area = r.rect;
+                    }
+                }
+            }
+        }
+        (area, close)
+    }
+
+    #[test]
+    fn window_can_shrink() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        s.remote_name = "DESKTOP-ABCDEFG".into();
+        s.monitors = 2;
+        let mut bad = Vec::new();
+        for w in [1600.0, 1000.0, 800.0, 480.0, 320.0, MIN_WINDOW[0], 800.0, 1600.0] {
+            let (a, close) = screen_area(&ctx, &mut s, w, 300.0);
+            println!("視窗 {w} → 畫面區 {a:?}，中斷鈕 {close:?}，完整工具列 {}", s.bar_width);
+            if (a.width() - w).abs() > 1.0 || a.top() > 60.0 || close.right() > w || !close.is_positive() {
+                bad.push((w, a, close));
+            }
+        }
+        assert!(bad.is_empty(), "畫面區沒有跟著縮放，或中斷鈕被切掉：{bad:?}");
+    }
+
+    #[test]
+    fn icons_have_glyphs() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let font = egui::FontId::proportional(14.0);
+        let missing: Vec<char> = "☰⛶✏✖▶💾📋🔄🖥🖵🗑🗗"
+            .chars()
+            .filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
+            .collect();
+        assert!(missing.is_empty(), "字型缺少圖示：{missing:?}");
+    }
 }

@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+# eframe 沒有轉出這個選項；少了它，按鈕上的圖示會變成空白方框
+egui = { version = "0.38.1", default-features = false, features = ["monochrome_emoji_fonts"] }
 futures-util = "0.3.34"
 jpeg-decoder = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
