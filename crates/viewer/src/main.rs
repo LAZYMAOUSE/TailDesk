@@ -896,6 +896,57 @@ mod tests {
         assert!(bad.is_empty(), "畫面區沒有跟著縮放，或中斷鈕被切掉：{bad:?}");
     }
 
+    fn frame(ctx: &egui::Context, app: &mut App, time: f64, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 800.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.connect_ui(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// 連線頁每個主機按鈕都要能用滑鼠點
+    #[test]
+    fn mouse_clicks_host() {
+        for hold in [1, 5, 20] {
+            let ctx = egui::Context::default();
+            setup_fonts(&ctx);
+            let host = HostEntry { name: "pc".into(), addr: "127.0.0.1:1".into(), password: String::new() };
+            let mut app = App {
+                cfg: ViewerConfig { hosts: vec![host], ..Default::default() },
+                form: HostEntry::default(),
+                editing: None,
+                error: String::new(),
+                session: None,
+                hwnd: None,
+                exe: None,
+                update_rx: None,
+                update: None,
+            };
+            let mut t = 0.0;
+            let mut step = |app: &mut App, ev: Vec<Event>| {
+                t += 0.016;
+                frame(&ctx, app, t, ev);
+            };
+            let p = pos2(120.0, 95.0);
+            let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            step(&mut app, vec![]);
+            for i in 0..10 {
+                step(&mut app, vec![Event::PointerMoved(p + Vec2::splat(i as f32 - 9.0))]);
+            }
+            step(&mut app, vec![button(true)]);
+            for _ in 0..hold {
+                step(&mut app, vec![]);
+            }
+            step(&mut app, vec![button(false)]);
+            step(&mut app, vec![]);
+            assert!(app.session.is_some(), "按住 {hold} 個影格後放開，沒有連線");
+        }
+    }
+
     #[test]
     fn icons_have_glyphs() {
         let ctx = egui::Context::default();
