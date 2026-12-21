@@ -24,6 +24,7 @@ mod keymap;
 mod server;
 mod service;
 mod session;
+mod update;
 mod web;
 
 use clap::Parser;
@@ -60,10 +61,17 @@ struct Args {
     #[arg(long)]
     fps: Option<u8>,
 
+    /// 服務模式是否自動更新（true / false，預設 true）
+    #[arg(long, value_name = "true|false")]
+    auto_update: Option<bool>,
+
     #[arg(long, hide = true)]
     service: bool,
     #[arg(long, hide = true)]
     agent: bool,
+    /// 內部使用：由舊版程式完成換版
+    #[arg(long, hide = true, value_name = "VERSION")]
+    finish_update: Option<String>,
 }
 
 fn main() {
@@ -84,6 +92,12 @@ fn real_main(args: Args) -> anyhow::Result<()> {
         config::set_system_mode(true);
         log::init_file(&config::system_dir().join("host.log"));
         return service::run_dispatcher();
+    }
+
+    if let Some(version) = &args.finish_update {
+        config::set_system_mode(true);
+        log::init_file(&config::system_dir().join("host.log"));
+        return update::finish(version).inspect_err(|e| tlog!("[update] 更新失敗：{e:#}"));
     }
 
     // ── 安裝 / 移除（需要系統管理員，會自動跳 UAC） ──
@@ -122,8 +136,8 @@ fn real_main(args: Args) -> anyhow::Result<()> {
         config::set_system_mode(true);
         log::init_file(&config::system_dir().join("host.log"));
         let (cfg, _) = config::load_or_create()?;
-        tlog!("[agent] 啟動，埠號 {}", cfg.port);
-        return serve(cfg);
+        tlog!("[agent] 啟動 v{}，埠號 {}", env!("CARGO_PKG_VERSION"), cfg.port);
+        return serve(cfg, true);
     }
 
     // ── 主控台模式 ──
@@ -137,15 +151,21 @@ fn real_main(args: Args) -> anyhow::Result<()> {
         config::save(&cfg)?;
     }
     print_banner(&cfg);
-    serve(cfg)
+    serve(cfg, false)
 }
 
-fn serve(cfg: config::Config) -> anyhow::Result<()> {
+fn serve(cfg: config::Config, agent: bool) -> anyhow::Result<()> {
+    let shared = Arc::new(server::Shared::new(cfg));
+    if !agent {
+        update::spawn_notice();
+    } else if shared.cfg.auto_update {
+        update::spawn_updater(shared.clone());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    rt.block_on(server::run(Arc::new(server::Shared::new(cfg))))
+    rt.block_on(server::run(shared))
 }
 
 /// 讀設定並套用命令列參數，回傳 (設定, 是否有變更)
@@ -170,6 +190,10 @@ fn apply_args(args: &Args) -> anyhow::Result<(config::Config, bool)> {
     }
     if let Some(f) = args.fps {
         cfg.fps = f.clamp(1, 60);
+        dirty = true;
+    }
+    if let Some(on) = args.auto_update {
+        cfg.auto_update = on;
         dirty = true;
     }
     if args.allow_lan {
@@ -205,6 +229,9 @@ fn print_banner(cfg: &config::Config) {
         println!(" MagicDNS：      http://{}:{}", name.to_lowercase(), cfg.port);
     }
     println!(" Windows Viewer：taildesk-viewer → 主機填上面的 IP 或名稱");
+    if service::is_installed() {
+        println!(" 自動更新：{}", if cfg.auto_update { "開啟" } else { "關閉" });
+    }
     if cfg.allow_lan {
         println!(" ⚠ 已允許區域網路連線（--allow-lan）");
     }

@@ -27,6 +27,17 @@ jobs:
             target/release/taildesk-host.exe
             target/release/taildesk-viewer.exe
 
+  update-e2e:
+    name: 自動更新測試（真的安裝服務並更新）
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: pwsh
+        run: ./scripts/test_update.ps1
+
   ios:
     name: iOS（未簽名 IPA，給 SideStore 安裝）
     runs-on: macos-15
@@ -65,7 +76,7 @@ jobs:
   release:
     name: 發佈 Release（推送 v* 標籤時）
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, ios]
+    needs: [windows, update-e2e, ios]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +86,8 @@ jobs:
           merge-multiple: true
       - name: 產生 SideStore 來源 JSON
         run: python3 scripts/make_source.py "${GITHUB_REF_NAME}" out/TailDesk.ipa out/sidestore.json
+      - name: 產生 Windows 自動更新資訊
+        run: python3 scripts/make_update.py "${GITHUB_REF_NAME}" out
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*

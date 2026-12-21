@@ -18,6 +18,7 @@
 | `crates/host` | Rust | ~1.9 MB | 被控端，單一 exe；可直接執行或 `--install` 成系統服務 |
 | `crates/viewer` | Rust (egui) | ~7 MB | Windows 原生控制端 |
 | `crates/proto` | Rust | – | 共用通訊協定 |
+| `crates/update` | Rust | – | 共用的自動更新（檢查、下載、核對） |
 | `web/` | JS | – | 觸控客戶端，**Host 內建網頁版與 iOS App 共用同一份** |
 | `ios/` | Swift | – | iOS App 外殼（全螢幕 WKWebView + 震動回饋），可用 SideStore 安裝 |
 
@@ -109,6 +110,15 @@ Safari 打開 `http://100.x.y.z:47300` → 分享 →「加入主畫面」，就
 - 「📋 傳送剪貼簿文字」：把本機剪貼簿文字輸入到遠端
 
 也可以直接用瀏覽器開 `http://100.x.y.z:47300`。
+
+## 自動更新（Windows）
+
+- **Host（服務模式）**：開機 1 分鐘後及之後每 6 小時檢查 GitHub Release。下載並核對 SHA-256 後，等到沒有人連線才更換；新版無法正常啟動時會自動換回舊版。紀錄在 `host.log`（`[update]`）。
+  關閉：`taildesk-host.exe --install --auto-update false`
+- **Viewer**：開啟時在背景更新，下次開啟（或按「立即重新啟動」）生效。可在連線頁取消勾選「自動更新」。
+- 主控台模式的 Host 只會提示有新版，不會自動更換。
+
+更新的信任來源是這個 GitHub repo：能在這裡發布 Release 的人，就能在已安裝的電腦上執行程式，請保護好 GitHub 帳號（開啟兩步驟驗證）。
 
 ## 編譯
 

@@ -43,6 +43,8 @@ pub struct Config {
     pub quality: u8,
     pub fps: u8,
     pub allow_lan: bool,
+    /// 服務模式：有新版時自動更新
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -53,6 +55,7 @@ impl Default for Config {
             quality: 70,
             fps: 30,
             allow_lan: false,
+            auto_update: true,
         }
     }
 }

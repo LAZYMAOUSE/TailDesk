@@ -211,7 +211,7 @@ fn spawn_agent(exe: &Path, session: u32) -> anyhow::Result<Agent> {
 
 // ───────────────────────── 安裝 / 移除 ─────────────────────────
 
-const EXE_NAME: &str = "taildesk-host.exe";
+pub const EXE_NAME: &str = "taildesk-host.exe";
 const SAS_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const SAS_VALUE: &str = "SoftwareSASGeneration";
 
@@ -249,7 +249,14 @@ pub fn install_dir() -> PathBuf {
         .join("TailDesk")
 }
 
-fn stop_service_and_wait() {
+/// 啟動服務（更新換檔後使用）
+pub fn start_service() -> anyhow::Result<()> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    mgr.open_service(SERVICE_NAME, ServiceAccess::START)?.start(&[] as &[&str])?;
+    Ok(())
+}
+
+pub fn stop_service_and_wait() {
     let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
     let Ok(svc) = mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS) else { return };
     let _ = svc.stop();
@@ -377,13 +384,16 @@ pub fn uninstall() -> anyhow::Result<()> {
         println!("已還原 Ctrl+Alt+Del 系統設定");
     }
 
-    let mut left = remove_files(&config::system_dir(), &["host.json", "host.log"]);
+    let mut left = remove_files(&config::system_dir(), &["host.json", "host.log", crate::update::SKIP_FILE]);
     left.extend(config::remove_user_config());
     println!("已刪除密碼設定與紀錄檔");
 
     // 程式：從安裝資料夾執行時無法刪除自己，交給背景程序等這個視窗關閉後再刪
     let dir = install_dir();
     let exe = dir.join(EXE_NAME);
+    for tag in ["new", "old"] {
+        let _ = std::fs::remove_file(taildesk_update::sibling(&exe, tag)); // 自動更新的暫存檔
+    }
     let running_self = std::env::current_exe().is_ok_and(|me| same_file(&me, &exe));
     if running_self {
         delete_after_exit(std::process::id(), &exe)?;

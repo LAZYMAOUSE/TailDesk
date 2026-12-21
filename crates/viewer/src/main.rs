@@ -6,6 +6,7 @@
 
 mod keymap;
 mod net;
+mod update;
 
 use eframe::egui::{self, pos2, Color32, ColorImage, Event, Key, MouseWheelUnit, PointerButton, Rect, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
@@ -29,11 +30,12 @@ struct ViewerConfig {
     hosts: Vec<HostEntry>,
     quality: u8,
     fps: u8,
+    auto_update: bool,
 }
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { hosts: Vec::new(), quality: 75, fps: 30 }
+        Self { hosts: Vec::new(), quality: 75, fps: 30, auto_update: true }
     }
 }
 
@@ -151,13 +153,61 @@ struct App {
     editing: Option<usize>,
     error: String,
     session: Option<Session>,
+    exe: Option<PathBuf>,
+    update_rx: Option<std::sync::mpsc::Receiver<update::Status>>,
+    update: Option<update::Status>,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        Self { cfg: ViewerConfig::load(), form: HostEntry::default(), editing: None, error: String::new(), session: None }
+        let cfg = ViewerConfig::load();
+        // 開發用的 debug 版不自動更新，免得被換成正式版
+        let update_rx = (cfg.auto_update && !cfg!(debug_assertions)).then(|| update::spawn(cc.egui_ctx.clone()));
+        Self {
+            cfg,
+            form: HostEntry::default(),
+            editing: None,
+            error: String::new(),
+            session: None,
+            exe: std::env::current_exe().ok(), // 更新時會改名，所以先記住原本的路徑
+            update_rx,
+            update: None,
+        }
+    }
+
+    /// 連線頁最下方：更新狀態與開關
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(s) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.update = Some(s);
+        }
+        ui.add_space(16.0);
+        ui.separator();
+        match &self.update {
+            Some(update::Status::Ready(v)) => {
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::from_rgb(74, 222, 128), format!("已更新到 v{v}，下次開啟時生效"));
+                    if ui.button("立即重新啟動").clicked() {
+                        if let Some(Ok(_)) = self.exe.as_ref().map(|e| std::process::Command::new(e).spawn()) {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                });
+            }
+            Some(update::Status::Manual(v)) => {
+                ui.colored_label(Color32::from_rgb(250, 204, 21), format!("有新版 v{v}，但無法自動更換，請手動下載："));
+                let mut url = update::PAGE; // 唯讀、可選取複製
+                ui.add(egui::TextEdit::singleline(&mut url).desired_width(460.0));
+            }
+            None => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(concat!("TailDesk v", env!("CARGO_PKG_VERSION"))).weak());
+            if ui.checkbox(&mut self.cfg.auto_update, "自動更新").changed() {
+                self.cfg.save();
+            }
+        });
     }
 
     fn connect(&mut self, ctx: &egui::Context, host: HostEntry) {
@@ -258,6 +308,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.colored_label(Color32::from_rgb(248, 113, 113), &self.error);
             }
+            self.update_ui(ui);
             if let Some(h) = connect_to {
                 let ctx = ui.ctx().clone();
                 self.connect(&ctx, h);
