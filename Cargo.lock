@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-host"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-proto"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-update"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "serde",
@@ -2179,19 +2179,21 @@ dependencies = [
 
 [[package]]
 name = "taildesk-viewer"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "eframe",
  "egui",
  "futures-util",
  "jpeg-decoder",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "taildesk-proto",
  "taildesk-update",
  "tokio",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

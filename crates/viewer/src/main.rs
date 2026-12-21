@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod extra;
 mod keymap;
 mod net;
 mod update;
@@ -14,6 +15,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use taildesk_proto::{ClientMsg, MAX_IN_FLIGHT};
+use windows_sys::Win32::Foundation::HWND;
 
 // ───────────────────────── 設定檔 ─────────────────────────
 
@@ -90,6 +92,14 @@ struct Session {
     monitors: usize,
     monitor: i32,
     chose_monitor: bool,
+    /// 已要求主機切換、還沒收到確認的螢幕
+    wanted: Option<i32>,
+    /// 這個視窗；同主機的其他視窗靠它的標記找到它
+    hwnd: Option<HWND>,
+    /// 剛開啟、還沒出現的視窗（螢幕，開啟時間）
+    opening: Vec<(i32, Instant)>,
+    /// 在工具列點了哪個螢幕的視窗開關，等 App 處理
+    toggle_window: Option<i32>,
     /// 最小化期間丟掉了畫面，還原時要請主機重送整張
     stale: bool,
 }
@@ -118,6 +128,10 @@ impl Session {
             monitors: 1,
             monitor: 0,
             chose_monitor: false,
+            wanted: None,
+            hwnd: None,
+            opening: Vec::new(),
+            toggle_window: None,
             stale: false,
         }
     }
@@ -126,6 +140,46 @@ impl Session {
         if self.connected {
             self.conn.send(m);
         }
+    }
+
+    fn select_monitor(&mut self, index: i32) {
+        self.chose_monitor = true;
+        self.monitor = index;
+        self.wanted = Some(index);
+        self.send(ClientMsg::SelectMonitor { index });
+    }
+
+    fn title(&self) -> String {
+        let screen = match self.monitor {
+            _ if self.monitors < 2 => String::new(),
+            i if i < 0 => "（全部螢幕）".into(),
+            i => format!("（螢幕 {}）", i + 1),
+        };
+        format!("TailDesk – {}{screen}", self.host.display())
+    }
+
+    /// 同一台主機的其他視窗
+    fn siblings(&self) -> Vec<extra::Window> {
+        self.hwnd.map(|h| extra::siblings(h, &self.host)).unwrap_or_default()
+    }
+
+    /// 開啟或關閉某個螢幕的視窗。回傳 true 代表要關的是目前這個視窗
+    fn toggle_window(&mut self, monitor: i32, exe: Option<&std::path::Path>) -> bool {
+        let (Some(hwnd), Some(exe)) = (self.hwnd, exe) else { return false };
+        let siblings = self.siblings();
+        let open: Vec<_> = siblings.iter().filter(|w| w.monitor == monitor).collect();
+        if monitor == self.monitor {
+            return !siblings.is_empty(); // 只剩這個視窗時不關
+        }
+        if !open.is_empty() {
+            open.into_iter().for_each(extra::close);
+        } else {
+            match extra::open(exe, hwnd, &self.host, monitor, self.fullscreen) {
+                Ok(()) => self.opening.push((monitor, Instant::now())),
+                Err(e) => eprintln!("無法開啟視窗：{e}"),
+            }
+        }
+        false
     }
 
     fn release_all(&mut self) {
@@ -159,24 +213,44 @@ struct App {
     editing: Option<usize>,
     error: String,
     session: Option<Session>,
+    hwnd: Option<HWND>,
     exe: Option<PathBuf>,
     update_rx: Option<std::sync::mpsc::Receiver<update::Status>>,
     update: Option<update::Status>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, extra: Option<extra::Request>) -> Self {
         setup_fonts(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let cfg = ViewerConfig::load();
         // 開發用的 debug 版不自動更新，免得被換成正式版
-        let update_rx = (cfg.auto_update && !cfg!(debug_assertions)).then(|| update::spawn(cc.egui_ctx.clone()));
+        let update_rx = (cfg.auto_update && extra.is_none() && !cfg!(debug_assertions)).then(|| update::spawn(cc.egui_ctx.clone()));
+        let hwnd = extra::hwnd(cc);
+        let session = extra.map(|r| {
+            if let (Some(h), Some(screen)) = (hwnd, r.place) {
+                extra::place(h, screen);
+            }
+            let mut s = Session::new(r.host, &cc.egui_ctx);
+            s.hwnd = hwnd;
+            if let Some(h) = hwnd {
+                extra::mark(h, &s.host, r.monitor);
+            }
+            s.monitor = r.monitor;
+            s.chose_monitor = true;
+            if r.fullscreen {
+                s.fullscreen = true;
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+            s
+        });
         Self {
             cfg,
             form: HostEntry::default(),
             editing: None,
             error: String::new(),
-            session: None,
+            session,
+            hwnd,
             exe: std::env::current_exe().ok(), // 更新時會改名，所以先記住原本的路徑
             update_rx,
             update: None,
@@ -218,8 +292,9 @@ impl App {
 
     fn connect(&mut self, ctx: &egui::Context, host: HostEntry) {
         self.error.clear();
-        let s = Session::new(host, ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("TailDesk – {}", s.host.display())));
+        let mut s = Session::new(host, ctx);
+        s.hwnd = self.hwnd;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(s.title()));
         self.session = Some(s);
     }
 
@@ -227,6 +302,9 @@ impl App {
         match outcome {
             Outcome::Stay => self.session = Some(s),
             Outcome::Back(err) => {
+                if let Some(h) = s.hwnd {
+                    extra::unmark(h, &s.host);
+                }
                 if s.fullscreen {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 }
@@ -340,6 +418,11 @@ impl eframe::App for App {
             return;
         };
         let outcome = session_ui(ui, &mut s, &mut self.cfg);
+        if let Some(m) = s.toggle_window.take() {
+            if s.toggle_window(m, self.exe.as_deref()) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         self.finish(ui.ctx(), s, outcome);
     }
 
@@ -383,13 +466,24 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
                 s.ensure_texture(ctx, w, h);
                 s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
                 if s.chose_monitor {
-                    s.send(ClientMsg::SelectMonitor { index: s.monitor }); // 重連後維持原本選的螢幕
+                    s.select_monitor(s.monitor); // 重連後維持原本選的螢幕
                 }
                 remember_host(cfg, &s.host);
             }
             net::NetEvent::Monitors { count, current } => {
                 s.monitors = count;
-                s.monitor = current;
+                match s.wanted {
+                    // 還沒切過去（例如剛連上時主機先報主螢幕）；那個螢幕已經不在就照主機說的
+                    Some(w) if w != current && w < count as i32 => {}
+                    _ => {
+                        s.wanted = None;
+                        s.monitor = current;
+                    }
+                }
+                if let Some(h) = s.hwnd {
+                    extra::mark(h, &s.host, s.monitor);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(s.title()));
             }
             net::NetEvent::Size { w, h } => s.ensure_texture(ctx, w, h),
             net::NetEvent::Frame { .. } if hidden => s.stale = true,
@@ -434,6 +528,7 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
 
 /// 工具列的設定與按鍵；完整工具列與「☰」選單共用
 fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
+    ui.spacing_mut().slider_width = 75.0; // 預設視窗大小要放得下完整工具列
     ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
     ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("FPS"));
     if ui.button("套用").clicked() {
@@ -450,7 +545,7 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
     if ui.button("工作管理員").clicked() {
         tap_combo(s, &["ControlLeft", "ShiftLeft", "Escape"]);
     }
-    if ui.button("📋 傳送剪貼簿文字").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
+    if ui.button("📋 傳送剪貼簿").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
         if let Some(text) = read_clipboard_text() {
             s.send(ClientMsg::Text { s: text });
         }
@@ -459,13 +554,39 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
         let label = if s.monitor < 0 { "🖵 全部螢幕".to_string() } else { format!("🖵 螢幕 {}/{}", s.monitor + 1, s.monitors) };
         if ui.button(label).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
             let next = if s.monitor < 0 { 0 } else if s.monitor + 1 >= s.monitors as i32 { -1 } else { s.monitor + 1 };
-            s.chose_monitor = true;
-            s.send(ClientMsg::SelectMonitor { index: next });
+            s.select_monitor(next);
         }
+        screen_windows(ui, s);
     }
     if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {
         s.send(ClientMsg::Refresh);
     }
+}
+
+/// 每個螢幕一顆開關：亮著 = 有視窗正在顯示，點一下開啟 / 關閉那個視窗
+fn screen_windows(ui: &mut egui::Ui, s: &mut Session) {
+    let open: Vec<i32> = s.siblings().iter().map(|w| w.monitor).collect();
+    s.opening.retain(|(m, t)| !open.contains(m) && t.elapsed() < Duration::from_secs(5));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label("🗗 視窗");
+        for m in 0..s.monitors as i32 {
+            let here = m == s.monitor;
+            let opening = s.opening.iter().any(|(o, _)| *o == m);
+            let on = here || opening || open.contains(&m);
+            let tip = match (here, on) {
+                (true, _) if open.is_empty() => format!("螢幕 {} 就是這個視窗", m + 1),
+                (true, _) => format!("關閉這個視窗（螢幕 {}），其他視窗保留", m + 1),
+                (_, true) => format!("關閉螢幕 {} 的視窗", m + 1),
+                _ => format!("另開一個視窗顯示螢幕 {}", m + 1),
+            };
+            if ui.add(egui::Button::new(format!("{}", m + 1)).selected(on)).on_hover_text(tip).clicked() && !opening {
+                s.toggle_window = Some(m);
+            }
+        }
+    });
+    // 其他視窗開關時這裡不會收到事件，定時更新按鈕狀態
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
 }
 
 /// 全螢幕與中斷：視窗再窄也直接看得到；`text` 為 false 時只顯示圖示
@@ -480,8 +601,9 @@ fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, text: bool) -> Outcome
         s.fullscreen = !s.fullscreen;
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
     }
-    if ui.button(if text { "✖ 中斷" } else { "✖" }).on_hover_text("中斷連線").clicked() {
+    if ui.button(if text { "✖ 中斷" } else { "✖" }).on_hover_text("中斷和這台電腦的連線（所有螢幕的視窗）").clicked() {
         s.release_all();
+        s.siblings().iter().for_each(extra::close);
         return Outcome::Back(String::new());
     }
     Outcome::Stay
@@ -534,9 +656,11 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
             if hovering && s.connected {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
             } else if s.connected {
-                // 本機游標不在畫面上時，畫出遠端游標位置
+                // 本機游標不在畫面上時，畫出遠端游標位置（游標在別的螢幕就不畫）
                 let p = img_rect.min + Vec2::new(s.cursor.0 as f32, s.cursor.1 as f32) * scale;
-                ui.painter().circle(p, 4.0, Color32::WHITE, egui::Stroke::new(1.5, Color32::BLACK));
+                if img_rect.contains(p) {
+                    ui.painter().circle(p, 4.0, Color32::WHITE, egui::Stroke::new(1.5, Color32::BLACK));
+                }
             }
             if !s.status.is_empty() {
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &s.status, egui::FontId::proportional(18.0), Color32::from_rgb(250, 204, 21));
@@ -674,6 +798,11 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
+    let is_extra = std::env::args().nth(1).as_deref() == Some(extra::ARG);
+    let request = if is_extra { extra::read_request() } else { None };
+    if is_extra && request.is_none() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TailDesk")
@@ -684,7 +813,7 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    eframe::run_native("TailDesk", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("TailDesk", options, Box::new(|cc| Ok(Box::new(App::new(cc, request)))))
 }
 
 #[cfg(test)]
