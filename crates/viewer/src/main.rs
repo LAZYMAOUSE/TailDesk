@@ -215,6 +215,7 @@ struct App {
     session: Option<Session>,
     hwnd: Option<HWND>,
     exe: Option<PathBuf>,
+    /// 有值 = 正在檢查 / 下載更新
     update_rx: Option<std::sync::mpsc::Receiver<update::Status>>,
     update: Option<update::Status>,
 }
@@ -225,7 +226,11 @@ impl App {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let cfg = ViewerConfig::load();
         // 開發用的 debug 版不自動更新，免得被換成正式版
-        let update_rx = (cfg.auto_update && extra.is_none() && !cfg!(debug_assertions)).then(|| update::spawn(cc.egui_ctx.clone()));
+        let exe = std::env::current_exe().ok(); // 更新時會改名，所以先記住原本的路徑
+        let update_rx = exe
+            .clone()
+            .filter(|_| cfg.auto_update && extra.is_none() && !cfg!(debug_assertions))
+            .map(|e| update::spawn(cc.egui_ctx.clone(), e));
         let hwnd = extra::hwnd(cc);
         let session = extra.map(|r| {
             if let (Some(h), Some(screen)) = (hwnd, r.place) {
@@ -251,7 +256,7 @@ impl App {
             error: String::new(),
             session,
             hwnd,
-            exe: std::env::current_exe().ok(), // 更新時會改名，所以先記住原本的路徑
+            exe,
             update_rx,
             update: None,
         }
@@ -259,8 +264,12 @@ impl App {
 
     /// 連線頁最下方：更新狀態與開關
     fn update_ui(&mut self, ui: &mut egui::Ui) {
-        if let Some(s) = self.update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.update = Some(s);
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(s) => (self.update, self.update_rx) = (Some(s), None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         ui.add_space(16.0);
         ui.separator();
@@ -280,12 +289,34 @@ impl App {
                 let mut url = update::PAGE; // 唯讀、可選取複製
                 ui.add(egui::TextEdit::singleline(&mut url).desired_width(460.0));
             }
-            None => {}
+            _ => {}
         }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(concat!("TailDesk v", env!("CARGO_PKG_VERSION"))).weak());
             if ui.checkbox(&mut self.cfg.auto_update, "自動更新").changed() {
                 self.cfg.save();
+            }
+            if matches!(self.update, Some(update::Status::Ready(_))) {
+                return; // 已換成新版，等重新啟動
+            }
+            let checking = self.update_rx.is_some();
+            if ui.add_enabled(!checking && self.exe.is_some(), egui::Button::new("🔄 立即檢查更新")).clicked() {
+                self.update = None;
+                self.update_rx = self.exe.clone().map(|e| update::spawn(ui.ctx().clone(), e));
+            }
+            if checking {
+                ui.spinner();
+                ui.label("檢查中，有新版會直接下載…");
+            } else {
+                match &self.update {
+                    Some(update::Status::Latest) => {
+                        ui.colored_label(Color32::from_rgb(74, 222, 128), "已經是最新版");
+                    }
+                    Some(update::Status::Failed(why)) => {
+                        ui.colored_label(Color32::from_rgb(248, 113, 113), "檢查失敗，請確認網路後再試").on_hover_text(why);
+                    }
+                    _ => {}
+                }
             }
         });
     }

@@ -78,6 +78,11 @@ pub fn download(r: &Release, dest: &Path) -> anyhow::Result<()> {
     res
 }
 
+/// `path` 已經是這一版（例如另一個視窗剛更新過）
+pub fn is_installed(r: &Release, path: &Path) -> bool {
+    verify(path, &r.info).is_ok()
+}
+
 fn verify(path: &Path, info: &FileInfo) -> anyhow::Result<()> {
     let data = std::fs::read(path).context("讀不到下載的檔案")?;
     anyhow::ensure!(data.len() as u64 == info.size, "檔案大小不符：{} / {}", data.len(), info.size);
@@ -151,13 +156,16 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let (exe, new) = (d.join("a.exe"), d.join("a.new.exe"));
         assert_eq!(sibling(&exe, "new"), new);
-        let info = find_newer(M, "a.exe", "0.1.0").unwrap().unwrap().info;
+        let rel = find_newer(M, "a.exe", "0.1.0").unwrap().unwrap();
+        let info = rel.info.clone();
         std::fs::write(&exe, "old").unwrap();
         std::fs::write(&new, "abd").unwrap();
         assert!(verify(&new, &info).is_err(), "內容不同要擋下");
         std::fs::write(&new, "abc").unwrap();
         verify(&new, &info).unwrap();
+        assert!(!is_installed(&rel, &exe));
         replace_running(&exe, &new).unwrap();
+        assert!(is_installed(&rel, &exe));
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "abc");
         assert_eq!(std::fs::read_to_string(sibling(&exe, "old")).unwrap(), "old");
         // 新檔不見時要還原
