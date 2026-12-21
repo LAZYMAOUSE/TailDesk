@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use taildesk_proto::ClientMsg;
+use taildesk_proto::{ClientMsg, MAX_IN_FLIGHT};
 
 // ───────────────────────── 設定檔 ─────────────────────────
 
@@ -83,6 +83,8 @@ struct Session {
     monitors: usize,
     monitor: i32,
     chose_monitor: bool,
+    /// 最小化期間丟掉了畫面，還原時要請主機重送整張
+    stale: bool,
 }
 
 impl Session {
@@ -108,6 +110,7 @@ impl Session {
             monitors: 1,
             monitor: 0,
             chose_monitor: false,
+            stale: false,
         }
     }
 
@@ -162,6 +165,20 @@ impl App {
         let s = Session::new(host, ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("TailDesk – {}", s.host.display())));
         self.session = Some(s);
+    }
+
+    fn finish(&mut self, ctx: &egui::Context, s: Session, outcome: Outcome) {
+        match outcome {
+            Outcome::Stay => self.session = Some(s),
+            Outcome::Back(err) => {
+                if s.fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title("TailDesk".into()));
+                self.error = err;
+                // drop(s) 會關閉 channel，網路執行緒隨之結束
+            }
+        }
     }
 
     fn connect_ui(&mut self, ui: &mut egui::Ui) {
@@ -261,17 +278,16 @@ impl eframe::App for App {
             self.connect_ui(ui);
             return;
         };
-        match session_ui(ui, &mut s, &mut self.cfg) {
-            Outcome::Stay => self.session = Some(s),
-            Outcome::Back(err) => {
-                if s.fullscreen {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title("TailDesk".into()));
-                self.error = err;
-                // drop(s) 會關閉 channel，網路執行緒隨之結束
-            }
-        }
+        let outcome = session_ui(ui, &mut s, &mut self.cfg);
+        self.finish(ui.ctx(), s, outcome);
+    }
+
+    /// 視窗最小化時 eframe 只會呼叫這裡、不會呼叫 `ui`，所以網路事件一律在這裡處理
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let Some(mut s) = self.session.take() else { return };
+        let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
+        let outcome = poll_net(ctx, &mut s, &mut self.cfg, hidden);
+        self.finish(ctx, s, outcome);
     }
 }
 
@@ -286,10 +302,15 @@ fn remember_host(cfg: &mut ViewerConfig, host: &HostEntry) {
     cfg.save();
 }
 
-fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
-    let ctx = ui.ctx().clone();
-
-    // ── 處理網路事件 ──
+/// 處理網路事件與自動重連。`hidden`（最小化）時丟掉畫面且不回 ack，主機就幾乎不再送畫面。
+fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden: bool) -> Outcome {
+    if s.stale && !hidden {
+        s.stale = false;
+        s.send(ClientMsg::Refresh);
+        for _ in 0..MAX_IN_FLIGHT {
+            s.send(ClientMsg::Ack); // 補回最小化期間沒回的 ack（主機端有上限，多送無妨）
+        }
+    }
     while let Ok(ev) = s.conn.rx.try_recv() {
         match ev {
             net::NetEvent::Connected { name, w, h } => {
@@ -298,7 +319,7 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 s.retries = 0;
                 s.status.clear();
                 s.remote_name = name;
-                s.ensure_texture(&ctx, w, h);
+                s.ensure_texture(ctx, w, h);
                 s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
                 if s.chose_monitor {
                     s.send(ClientMsg::SelectMonitor { index: s.monitor }); // 重連後維持原本選的螢幕
@@ -309,9 +330,12 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 s.monitors = count;
                 s.monitor = current;
             }
-            net::NetEvent::Size { w, h } => s.ensure_texture(&ctx, w, h),
+            net::NetEvent::Size { w, h } => s.ensure_texture(ctx, w, h),
+            net::NetEvent::Frame { .. } if hidden => s.stale = true,
             net::NetEvent::Frame { cursor, rects } => {
                 s.cursor = cursor;
+                // 畫面真的收下才回 ack，UI 來不及處理時主機會自動放慢
+                s.send(ClientMsg::Ack);
                 if let Some(tex) = &mut s.tex {
                     for (pos, img) in rects {
                         if pos[0] + img.resolution()[0] <= s.size[0] && pos[1] + img.resolution()[1] <= s.size[1] {
@@ -323,6 +347,7 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
             net::NetEvent::AuthFail(msg) => return Outcome::Back(format!("驗證失敗：{msg}")),
             net::NetEvent::Disconnected(msg) => {
                 s.connected = false;
+                s.stale = false;
                 if !s.ever_connected {
                     let msg = if msg.is_empty() { "無法連線".into() } else { msg };
                     return Outcome::Back(format!("無法連線到 {}：{msg}\n請確認 Tailscale 已連線、Host 已啟動。", s.host.addr));
@@ -343,6 +368,11 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
+    Outcome::Stay
+}
+
+fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
+    let ctx = ui.ctx().clone();
 
     // ── 工具列 ──
     let mut outcome = Outcome::Stay;

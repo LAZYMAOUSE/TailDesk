@@ -87,6 +87,7 @@ function connect(target) {
   S.ws = ws;
   ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', password: target.pw }));
   ws.onmessage = (ev) => {
+    S.lastMsg = performance.now();
     if (typeof ev.data === 'string') onHostMsg(JSON.parse(ev.data));
     else onFrame(ev.data);
   };
@@ -1156,13 +1157,30 @@ $('#sNatural').addEventListener('change', (e) => { prefs.natural = e.target.chec
 onTap($('#sRefresh'), () => { send({ t: 'refresh' }); toast('已要求完整畫面'); });
 onTap($('#sRelease'), () => { send({ t: 'release_all' }); clearMods(); toast('已放開所有按鍵'); });
 
+// 從背景回來時，連線可能早已斷掉但沒收到通知：要一張完整畫面，沒回應就重連
+let aliveTimer = 0;
+function checkAlive() {
+  clearTimeout(aliveTimer);
+  const ws = S.ws, t0 = performance.now();
+  send({ t: 'refresh' });
+  send({ t: 'ack' });
+  aliveTimer = setTimeout(() => {
+    if (S.ws !== ws || !S.authed || document.hidden || S.lastMsg > t0) return;
+    S.authed = false;
+    S.retry = 1; // 大於 0：這次失敗會繼續重試，不會跳回登入頁
+    connect(S.target);
+  }, 2500);
+}
+
 // 背景 / 前景
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     VK.release();
     send({ t: 'release_all' });
+  } else if (S.authed) {
+    checkAlive();
   } else if (S.everAuthed && !S.authed && !S.manualClose && S.target) {
-    S.retry = 0;
+    S.retry = 1; // 大於 0：這次失敗會繼續重試，不會跳回登入頁
     connect(S.target);
   }
 });

@@ -101,9 +101,11 @@ async fn run(
                                     Err(e) => eprintln!("JPEG 解碼失敗：{e}"),
                                 }
                             }
+                            // ack 由 UI 收下畫面後才送（見 poll_net）
                             let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), rects });
+                        } else {
+                            sink.send(to_msg(&ClientMsg::Ack)).await?;
                         }
-                        sink.send(to_msg(&ClientMsg::Ack)).await?;
                     }
                     Message::Close(_) => anyhow::bail!("主機已關閉連線"),
                     _ => {}
