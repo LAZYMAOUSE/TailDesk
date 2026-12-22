@@ -92,6 +92,12 @@ struct Session {
     monitors: usize,
     monitor: i32,
     chose_monitor: bool,
+    /// 放大倍率：1 = 剛好放進視窗
+    zoom: f32,
+    /// 放大後畫面左上角相對於顯示區的位移（≤ 0）
+    pan: Vec2,
+    /// 上一個影格的顯示區，工具列的放大按鈕以它的中心為準
+    view: Rect,
     /// 已要求主機切換、還沒收到確認的螢幕
     wanted: Option<i32>,
     /// 這個視窗；同主機的其他視窗靠它的標記找到它
@@ -128,6 +134,9 @@ impl Session {
             monitors: 1,
             monitor: 0,
             chose_monitor: false,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            view: Rect::NOTHING,
             wanted: None,
             hwnd: None,
             opening: Vec::new(),
@@ -180,6 +189,38 @@ impl Session {
             }
         }
         false
+    }
+
+    /// 依目前的倍率與位移排出畫面位置；回傳（畫面範圍, 每個遠端像素佔幾點）
+    fn layout(&mut self, view: Rect) -> (Rect, f32) {
+        let size = Vec2::new(self.size[0].max(1) as f32, self.size[1].max(1) as f32);
+        let scale = (view.width() / size.x).min(view.height() / size.y) * self.zoom;
+        let img = size * scale;
+        let mut min = view.min;
+        for (i, (v, m)) in [(view.width(), &mut min.x), (view.height(), &mut min.y)].into_iter().enumerate() {
+            if img[i] <= v {
+                self.pan[i] = 0.0;
+                *m += (v - img[i]) / 2.0;
+            } else {
+                self.pan[i] = self.pan[i].clamp(v - img[i], 0.0);
+                *m += self.pan[i];
+            }
+        }
+        (Rect::from_min_size(min, img), scale)
+    }
+
+    /// 以 `at` 為中心縮放（`at` 底下的遠端位置不動）；`factor` = 0 代表回到剛好放進視窗
+    fn zoom_at(&mut self, view: Rect, at: egui::Pos2, factor: f32) {
+        if !view.is_positive() || self.size[0] == 0 {
+            return;
+        }
+        let (img, scale) = self.layout(view);
+        let remote = (at - img.min) / scale;
+        let fit = scale / self.zoom;
+        // 最大放到每個遠端像素 8 點
+        self.zoom = if factor == 0.0 { 1.0 } else { (self.zoom * factor).clamp(1.0, (8.0 / fit).max(1.0)) };
+        self.pan = at - view.min - remote * fit * self.zoom;
+        self.layout(view);
     }
 
     fn release_all(&mut self) {
@@ -559,13 +600,17 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
 
 /// 工具列的設定與按鍵；完整工具列與「☰」選單共用
 fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
-    ui.spacing_mut().slider_width = 75.0; // 預設視窗大小要放得下完整工具列
-    ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
-    ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("FPS"));
-    if ui.button("套用").clicked() {
-        s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
-        cfg.save();
-    }
+    // 拉動滑桿時選單要留著，點到外面才關
+    let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    egui::containers::menu::MenuButton::new("⚙ 畫質").config(keep_open).ui(ui, |ui| {
+        ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
+        ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("FPS"));
+        if ui.button("套用").clicked() {
+            s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
+            cfg.save();
+        }
+    });
+    zoom_buttons(ui, s);
     ui.separator();
     if ui.button("Win").on_hover_text("按一下 Windows 鍵").clicked() {
         tap_combo(s, &["MetaLeft"]);
@@ -592,6 +637,27 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
     if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {
         s.send(ClientMsg::Refresh);
     }
+}
+
+/// 放大縮小：－ 倍率 ＋（按倍率回到剛好放進視窗）
+fn zoom_buttons(ui: &mut egui::Ui, s: &mut Session) {
+    let view = s.view;
+    let (_, scale) = s.layout(view);
+    let percent = (scale * ui.ctx().pixels_per_point() * 100.0).round();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if ui.add_enabled(s.zoom > 1.0, egui::Button::new("➖")).on_hover_text("縮小（Ctrl+Alt+-）").clicked() {
+            s.zoom_at(view, view.center(), 1.0 / 1.25);
+        }
+        let label = if s.size[0] == 0 { "100%".to_string() } else { format!("{percent}%") };
+        let tip = "目前倍率（遠端 1 像素 = 本機幾 %）；按一下回到剛好放進視窗（Ctrl+Alt+0）\n放大：Ctrl+Alt+滾輪、Ctrl+Alt+=\n移動：拖曳捲軸，或把滑鼠移到畫面邊緣";
+        if ui.add(egui::Button::new(label).selected(s.zoom > 1.0)).on_hover_text(tip).clicked() {
+            s.zoom_at(view, view.center(), 0.0);
+        }
+        if ui.button("➕").on_hover_text("放大（Ctrl+Alt+=）").clicked() {
+            s.zoom_at(view, view.center(), 1.25);
+        }
+    });
 }
 
 /// 每個螢幕一顆開關：亮著 = 有視窗正在顯示，點一下開啟 / 關閉那個視窗
@@ -655,7 +721,6 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                     outcome = bar_window_buttons(ui, s, true);
                     s.bar_width = ui.min_rect().width();
                 } else {
-                    // 拉動滑桿時選單要留著，點到外面才關
                     let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                     egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
                     outcome = bar_window_buttons(ui, s, false);
@@ -674,22 +739,28 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
         .show(ui, |ui| {
             let avail = ui.max_rect();
             let response = ui.allocate_rect(avail, egui::Sense::click_and_drag());
-            let Some(tex) = &s.tex else {
+            if s.tex.is_none() {
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &s.status, egui::FontId::proportional(18.0), Color32::LIGHT_GRAY);
                 return;
-            };
-            let (w, h) = (s.size[0] as f32, s.size[1] as f32);
-            let scale = (avail.width() / w).min(avail.height() / h);
-            let img_rect = Rect::from_center_size(avail.center(), Vec2::new(w * scale, h * scale));
+            }
+            s.view = avail;
+            let (img_rect, _) = s.layout(avail);
+            let bars = scroll_bars(ui, s, avail, img_rect);
+            edge_pan(ui, s, avail, bars);
+            let (img_rect, scale) = s.layout(avail);
+            let Some(tex) = &s.tex else { return };
             ui.painter().image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            // 實際看得到、可以操作的部分（扣掉捲軸）
+            let input_rect = img_rect.intersect(bars);
+            paint_scroll_bars(ui, avail, img_rect);
 
-            let hovering = response.hovered();
+            let hovering = response.hovered() && ui.ctx().pointer_hover_pos().is_some_and(|p| bars.contains(p));
             if hovering && s.connected {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
             } else if s.connected {
-                // 本機游標不在畫面上時，畫出遠端游標位置（游標在別的螢幕就不畫）
+                // 本機游標不在畫面上時，畫出遠端游標位置（游標在別的螢幕或捲出畫面就不畫）
                 let p = img_rect.min + Vec2::new(s.cursor.0 as f32, s.cursor.1 as f32) * scale;
-                if img_rect.contains(p) {
+                if input_rect.contains(p) {
                     ui.painter().circle(p, 4.0, Color32::WHITE, egui::Stroke::new(1.5, Color32::BLACK));
                 }
             }
@@ -697,9 +768,73 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &s.status, egui::FontId::proportional(18.0), Color32::from_rgb(250, 204, 21));
             }
 
-            handle_input(ui, s, img_rect, scale, hovering);
+            handle_input(ui, s, img_rect, input_rect, scale, hovering);
         });
     outcome
+}
+
+const BAR: f32 = 10.0;
+
+/// 放大後可拖曳的捲軸；回傳扣掉捲軸後的顯示區
+fn scroll_bars(ui: &mut egui::Ui, s: &mut Session, view: Rect, img: Rect) -> Rect {
+    let mut inner = view;
+    let (hbar, vbar) = (img.width() > view.width() + 0.5, img.height() > view.height() + 0.5);
+    if hbar {
+        inner.max.y -= BAR;
+        let r = Rect::from_min_max(pos2(view.min.x, view.max.y - BAR), view.max);
+        let d = ui.interact(r, ui.scope_id().with("hbar"), egui::Sense::drag()).drag_delta().x;
+        s.pan.x -= d * img.width() / view.width();
+    }
+    if vbar {
+        inner.max.x -= BAR;
+        let r = Rect::from_min_max(pos2(view.max.x - BAR, view.min.y), view.max);
+        let d = ui.interact(r, ui.scope_id().with("vbar"), egui::Sense::drag()).drag_delta().y;
+        s.pan.y -= d * img.height() / view.height();
+    }
+    inner
+}
+
+fn paint_scroll_bars(ui: &egui::Ui, view: Rect, img: Rect) {
+    let p = ui.painter();
+    let thumb = Color32::from_rgba_unmultiplied(200, 200, 200, 150);
+    if img.width() > view.width() + 0.5 {
+        let track = Rect::from_min_max(pos2(view.min.x, view.max.y - BAR), view.max);
+        p.rect_filled(track, 0.0, Color32::from_black_alpha(160));
+        let (a, b) = ((view.min.x - img.min.x) / img.width(), (view.max.x - img.min.x) / img.width());
+        let x = |f: f32| track.min.x + f * track.width();
+        p.rect_filled(Rect::from_min_max(pos2(x(a), track.min.y + 2.0), pos2(x(b), track.max.y - 2.0)), 3.0, thumb);
+    }
+    if img.height() > view.height() + 0.5 {
+        let track = Rect::from_min_max(pos2(view.max.x - BAR, view.min.y), view.max);
+        p.rect_filled(track, 0.0, Color32::from_black_alpha(160));
+        let (a, b) = ((view.min.y - img.min.y) / img.height(), (view.max.y - img.min.y) / img.height());
+        let y = |f: f32| track.min.y + f * track.height();
+        p.rect_filled(Rect::from_min_max(pos2(track.min.x + 2.0, y(a)), pos2(track.max.x - 2.0, y(b))), 3.0, thumb);
+    }
+}
+
+/// 放大時滑鼠移到畫面邊緣就往那個方向捲動
+fn edge_pan(ui: &egui::Ui, s: &mut Session, view: Rect, inner: Rect) {
+    const EDGE: f32 = 24.0;
+    const SPEED: f32 = 900.0; // 每秒幾點
+    if s.zoom <= 1.0 || ui.ctx().input(|i| i.pointer.any_down()) {
+        return; // 按著滑鼠時不捲，免得拖曳選取時畫面亂跑
+    }
+    let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| inner.contains(*p)) else { return };
+    let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
+    let mut dir = Vec2::ZERO;
+    if p.x < inner.min.x + EDGE { dir.x = 1.0 }
+    if p.x > inner.max.x - EDGE { dir.x = -1.0 }
+    if p.y < inner.min.y + EDGE { dir.y = 1.0 }
+    if p.y > inner.max.y - EDGE { dir.y = -1.0 }
+    if dir != Vec2::ZERO {
+        let before = s.pan;
+        s.pan += dir * SPEED * dt;
+        s.layout(view);
+        if s.pan != before {
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 fn tap_combo(s: &mut Session, codes: &[&str]) {
@@ -711,7 +846,7 @@ fn tap_combo(s: &mut Session, codes: &[&str]) {
     }
 }
 
-fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, scale: f32, hovering: bool) {
+fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: Rect, scale: f32, hovering: bool) {
     if !s.connected {
         return;
     }
@@ -729,7 +864,7 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, scale: f32, 
     for ev in events {
         match ev {
             Event::PointerMoved(p) => {
-                if img_rect.contains(p) {
+                if input_rect.contains(p) {
                     let r = to_remote(p);
                     if r != s.last_move {
                         s.last_move = r;
@@ -746,7 +881,7 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, scale: f32, 
                 };
                 let key = format!("mouse{b}");
                 if pressed {
-                    if !img_rect.contains(pos) {
+                    if !input_rect.contains(pos) {
                         continue;
                     }
                     let r = to_remote(pos);
@@ -755,6 +890,16 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, scale: f32, 
                     s.send(ClientMsg::Button { b, down: true });
                 } else if s.pressed.remove(&key) {
                     s.send(ClientMsg::Button { b, down: false });
+                }
+            }
+            // 本機快捷鍵：Ctrl+Alt+滾輪 放大縮小
+            Event::MouseWheel { unit, delta, modifiers, .. } if hovering && modifiers.ctrl && modifiers.alt => {
+                let steps = match unit {
+                    MouseWheelUnit::Point => delta.y / 50.0,
+                    _ => delta.y,
+                };
+                if let Some(p) = ctx.pointer_hover_pos() {
+                    s.zoom_at(s.view, p, 1.25f32.powf(steps));
                 }
             }
             Event::MouseWheel { unit, delta, .. } if hovering => {
@@ -775,6 +920,19 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, scale: f32, 
                 if pressed && key == Key::Enter && modifiers.ctrl && modifiers.alt {
                     s.fullscreen = !s.fullscreen;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
+                    continue;
+                }
+                // 本機快捷鍵：Ctrl+Alt+= 放大、Ctrl+Alt+- 縮小、Ctrl+Alt+0 回到剛好放進視窗
+                let factor = match key {
+                    Key::Equals | Key::Plus => Some(1.25),
+                    Key::Minus => Some(1.0 / 1.25),
+                    Key::Num0 => Some(0.0),
+                    _ => None,
+                };
+                if let Some(f) = factor.filter(|_| modifiers.ctrl && modifiers.alt) {
+                    if pressed {
+                        s.zoom_at(s.view, s.view.center(), f);
+                    }
                     continue;
                 }
                 let Some(code) = keymap::key_to_code(physical_key.unwrap_or(key)) else { continue };
@@ -945,6 +1103,82 @@ mod tests {
             step(&mut app, vec![]);
             assert!(app.session.is_some(), "按住 {hold} 個影格後放開，沒有連線");
         }
+    }
+
+    #[test]
+    fn zoom_keeps_point_under_cursor() {
+        let ctx = egui::Context::default();
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        s.size = [1920, 1080];
+        let view = Rect::from_min_size(pos2(0.0, 30.0), Vec2::new(960.0, 540.0));
+        let (img, scale) = s.layout(view);
+        assert_eq!((img, scale), (view, 0.5));
+        let at = pos2(700.0, 400.0);
+        let before = (at - img.min) / scale;
+        s.zoom_at(view, at, 3.0);
+        let (img, scale) = s.layout(view);
+        assert!((scale - 1.5).abs() < 1e-4);
+        assert!((((at - img.min) / scale) - before).length() < 0.01, "放大後滑鼠底下的位置要不變");
+        assert!(img.min.x <= view.min.x && img.max.x >= view.max.x && img.max.y >= view.max.y);
+        // 捲到最邊緣會停住
+        s.pan = Vec2::new(10_000.0, -10_000.0);
+        let (img, _) = s.layout(view);
+        assert_eq!(img.min.x, view.min.x);
+        assert_eq!(img.max.y, view.max.y);
+        // 有上限、也不會縮到比視窗小
+        s.zoom_at(view, at, 1000.0);
+        assert!((s.layout(view).1 - 8.0).abs() < 1e-3);
+        s.zoom_at(view, at, 0.001);
+        assert_eq!(s.layout(view), (view, 0.5));
+        s.zoom_at(view, at, 4.0);
+        s.zoom_at(view, at, 0.0);
+        assert_eq!(s.zoom, 1.0);
+    }
+
+    /// 用真實滑鼠的節奏拖曳下方捲軸、把滑鼠停在右邊緣，畫面都要跟著移動
+    #[test]
+    fn pan_with_scroll_bar_and_edge() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        s.ensure_texture(&ctx, 1920, 1080); // 測試環境的材質上限是 2048
+        let mut cfg = ViewerConfig::default();
+        let mut t = 0.0;
+        let mut step = |s: &mut Session, events: Vec<Event>| {
+            t += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 800.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                session_ui(ui, s, &mut cfg);
+            })
+            .textures_delta
+            .clear();
+        };
+        step(&mut s, vec![]);
+        let view = s.view;
+        s.zoom_at(view, view.center(), 2.0);
+        step(&mut s, vec![]);
+        let start = s.pan;
+        let btn = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let y = view.max.y - 4.0;
+        step(&mut s, vec![Event::PointerMoved(pos2(600.0, y))]);
+        step(&mut s, vec![btn(pos2(600.0, y), true)]);
+        for x in (610..=800).step_by(10) {
+            step(&mut s, vec![Event::PointerMoved(pos2(x as f32, y))]);
+        }
+        step(&mut s, vec![btn(pos2(800.0, y), false)]);
+        assert!(s.pan.x < start.x - 100.0, "拖曳捲軸沒有移動畫面：{start:?} → {:?}", s.pan);
+        assert_eq!(s.pan.y, start.y);
+        // 滑鼠停在右邊緣
+        let before = s.pan;
+        for _ in 0..30 {
+            step(&mut s, vec![Event::PointerMoved(pos2(view.max.x - BAR - 5.0, view.center().y))]);
+        }
+        assert!(s.pan.x < before.x - 50.0, "停在右邊緣沒有往右捲：{before:?} → {:?}", s.pan);
     }
 
     #[test]
