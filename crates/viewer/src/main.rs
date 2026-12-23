@@ -987,7 +987,13 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let is_extra = std::env::args().nth(1).as_deref() == Some(extra::ARG);
+    let first = std::env::args().nth(1);
+    if first.as_deref() == Some(update::REMOVE_OLD_ARG) {
+        update::remove_old_when_closed();
+        return Ok(());
+    }
+    update::remove_old_now();
+    let is_extra = first.as_deref() == Some(extra::ARG);
     let request = if is_extra { extra::read_request() } else { None };
     if is_extra && request.is_none() {
         return Ok(());

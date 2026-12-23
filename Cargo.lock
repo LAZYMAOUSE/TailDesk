@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-host"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "clap",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-proto"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-update"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "serde",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-viewer"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "eframe",

@@ -23,7 +23,7 @@ taildesk-proto = { path = "../proto" }
 taildesk-update = { path = "../update" }
 tokio = { version = "1.54.2", features = ["rt", "macros", "net", "sync", "time"] }
 tokio-tungstenite = "0.30.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1.34"
