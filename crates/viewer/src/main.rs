@@ -106,6 +106,8 @@ struct Session {
     opening: Vec<(i32, Instant)>,
     /// 在工具列點了哪個螢幕的視窗開關，等 App 處理
     toggle_window: Option<i32>,
+    /// 拖曳在另一個視窗上放開：等那邊的游標位置先送到，再送出放開（時間、按鍵）
+    release_at: Option<(Instant, u8)>,
     /// 最小化期間丟掉了畫面，還原時要請主機重送整張
     stale: bool,
 }
@@ -141,6 +143,7 @@ impl Session {
             hwnd: None,
             opening: Vec::new(),
             toggle_window: None,
+            release_at: None,
             stale: false,
         }
     }
@@ -225,6 +228,7 @@ impl Session {
 
     fn release_all(&mut self) {
         self.pressed.clear();
+        self.release_at = None;
         self.send(ClientMsg::ReleaseAll);
     }
 
@@ -273,6 +277,9 @@ impl App {
             .filter(|_| cfg.auto_update && extra.is_none() && !cfg!(debug_assertions))
             .map(|e| update::spawn(cc.egui_ctx.clone(), e));
         let hwnd = extra::hwnd(cc);
+        if let Some(h) = hwnd {
+            extra::accept_forwarded(h, &cc.egui_ctx);
+        }
         let session = extra.map(|r| {
             if let (Some(h), Some(screen)) = (hwnd, r.place) {
                 extra::place(h, screen);
@@ -860,6 +867,30 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
             (v.y.round() as i32).clamp(0, size[1] as i32 - 1),
         )
     };
+    let ppp = ctx.pixels_per_point();
+    // 按住滑鼠拖到同主機的另一個視窗上時，把位置轉交給它（見 extra.rs）
+    let drag_to_sibling = |s: &Session, p: egui::Pos2| {
+        let Some(h) = s.hwnd.filter(|_| s.pressed.iter().any(|k| k.starts_with("mouse"))) else { return false };
+        let (ox, oy) = extra::client_origin(h);
+        extra::forward_move(h, &s.host, (ox + (p.x * ppp).round() as i32, oy + (p.y * ppp).round() as i32))
+    };
+
+    // 其他視窗拖曳過來的游標位置
+    if let (Some((x, y)), Some(h)) = (extra::take_forwarded(), s.hwnd) {
+        let (ox, oy) = extra::client_origin(h);
+        let r = to_remote(pos2((x - ox) as f32 / ppp, (y - oy) as f32 / ppp));
+        s.last_move = r;
+        s.send(ClientMsg::Move { x: r.0, y: r.1 });
+    }
+    if let Some((at, b)) = s.release_at {
+        let now = Instant::now();
+        if now >= at || events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })) {
+            s.release_at = None;
+            s.send(ClientMsg::Button { b, down: false });
+        } else {
+            ctx.request_repaint_after(at - now);
+        }
+    }
 
     for ev in events {
         match ev {
@@ -870,6 +901,8 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
                         s.last_move = r;
                         s.send(ClientMsg::Move { x: r.0, y: r.1 });
                     }
+                } else {
+                    drag_to_sibling(s, p);
                 }
             }
             Event::PointerButton { pos, button, pressed, .. } => {
@@ -888,8 +921,18 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
                     s.send(ClientMsg::Move { x: r.0, y: r.1 });
                     s.pressed.insert(key);
                     s.send(ClientMsg::Button { b, down: true });
-                } else if s.pressed.remove(&key) {
-                    s.send(ClientMsg::Button { b, down: false });
+                } else if s.pressed.contains(&key) {
+                    let forwarded = !input_rect.contains(pos) && drag_to_sibling(s, pos);
+                    s.pressed.remove(&key);
+                    if forwarded {
+                        let wait = Duration::from_millis(80);
+                        if let Some((_, prev)) = s.release_at.replace((Instant::now() + wait, b)) {
+                            s.send(ClientMsg::Button { b: prev, down: false });
+                        }
+                        ctx.request_repaint_after(wait);
+                    } else {
+                        s.send(ClientMsg::Button { b, down: false });
+                    }
                 }
             }
             // 本機快捷鍵：Ctrl+Alt+滾輪 放大縮小

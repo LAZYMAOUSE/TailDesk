@@ -3,6 +3,10 @@
 //!
 //! 每個視窗用視窗屬性（SetProp）標記「哪台主機的第幾個螢幕」，視窗之間靠它找到彼此。
 //! 連線資料（含密碼）從 stdin 傳給新視窗，不放在命令列。
+//!
+//! 跨視窗拖曳：按住滑鼠時 Windows 會把滑鼠交給按下的那個視窗，所以由它把游標的螢幕座標
+//! 轉交給游標底下的同主機視窗，那個視窗再用自己的連線把游標移到它顯示的遠端螢幕。
+//! 按鍵放開仍由原視窗送出，遠端看到的就是一次連續的拖曳。
 
 use crate::HostEntry;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -10,11 +14,17 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetPropW, GetWindowRect, PostMessageW, RemovePropW, SetPropW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, EnumWindows, GetAncestor, GetPropW, GetWindowRect, PostMessageW, RemovePropW, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, WindowFromPoint, GA_ROOT, GWLP_WNDPROC, SWP_NOACTIVATE, SWP_NOZORDER, WM_APP,
+    WM_CLOSE, WNDPROC,
+};
 
 /// 新視窗的啟動參數；有它就代表這個程序是額外視窗
 pub const ARG: &str = "--extra-window";
@@ -139,6 +149,60 @@ fn free_screens(windows: &[HWND]) -> Vec<[i32; 4]> {
         EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut found as *mut _ as LPARAM);
         found.list.sort();
         found.list
+    }
+}
+
+/// 另一個視窗轉交過來的游標位置（螢幕座標，實體像素）
+const WM_FORWARD_MOVE: u32 = WM_APP + 0x54;
+
+static FORWARDED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static REPAINT: OnceLock<egui::Context> = OnceLock::new();
+static ORIGINAL_PROC: OnceLock<isize> = OnceLock::new();
+
+unsafe extern "system" fn forward_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_FORWARD_MOVE {
+        *FORWARDED.lock().unwrap() = Some((w as u32 as i32, l as u32 as i32));
+        if let Some(ctx) = REPAINT.get() {
+            ctx.request_repaint();
+        }
+        return 0;
+    }
+    let orig: WNDPROC = std::mem::transmute(*ORIGINAL_PROC.get().unwrap_or(&0));
+    CallWindowProcW(orig, hwnd, msg, w, l)
+}
+
+/// 讓這個視窗可以接收其他視窗轉交的游標位置（每個程序只有一個視窗，只裝一次）
+pub fn accept_forwarded(hwnd: HWND, ctx: &egui::Context) {
+    if ORIGINAL_PROC.get().is_some() {
+        return;
+    }
+    let _ = REPAINT.set(ctx.clone());
+    unsafe {
+        let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, forward_proc as *const () as isize);
+        let _ = ORIGINAL_PROC.set(orig);
+    }
+}
+
+/// 取出最新一次轉交過來的游標位置
+pub fn take_forwarded() -> Option<(i32, i32)> {
+    FORWARDED.lock().unwrap().take()
+}
+
+/// 視窗內容區左上角的螢幕座標（實體像素）
+pub fn client_origin(hwnd: HWND) -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe { ClientToScreen(hwnd, &mut p) };
+    (p.x, p.y)
+}
+
+/// 螢幕座標 `(x, y)` 底下如果是同主機的另一個視窗，就把位置轉交給它；回傳是否有轉交
+pub fn forward_move(own: HWND, host: &HostEntry, (x, y): (i32, i32)) -> bool {
+    unsafe {
+        let top = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        if top.is_null() || top == own || GetPropW(top, prop_name(host).as_ptr()).is_null() {
+            return false;
+        }
+        PostMessageW(top, WM_FORWARD_MOVE, x as u32 as WPARAM, y as u32 as LPARAM) != 0
     }
 }
 
