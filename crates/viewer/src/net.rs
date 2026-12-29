@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 pub enum NetEvent {
-    Connected { name: String, w: u32, h: u32 },
+    /// `clip`：主機支援剪貼簿
+    Connected { name: String, w: u32, h: u32, clip: bool },
     Size { w: u32, h: u32 },
     Monitors { count: usize, current: i32 },
     Frame { cursor: (i32, i32), rects: Vec<([usize; 2], ColorImage)> },
@@ -85,15 +86,24 @@ impl AsyncWrite for Counted {
     }
 }
 
+pub enum Out {
+    Msg(ClientMsg),
+    Clip(taildesk_clip::Clip),
+}
+
 pub struct Conn {
-    pub tx: mpsc::UnboundedSender<ClientMsg>,
+    pub tx: mpsc::UnboundedSender<Out>,
     pub rx: std_mpsc::Receiver<NetEvent>,
     pub stats: SharedStats,
 }
 
 impl Conn {
     pub fn send(&self, m: ClientMsg) {
-        let _ = self.tx.send(m);
+        let _ = self.tx.send(Out::Msg(m));
+    }
+
+    pub fn send_clip(&self, c: taildesk_clip::Clip) {
+        let _ = self.tx.send(Out::Clip(c));
     }
 }
 
@@ -130,11 +140,20 @@ async fn watchdog(stats: SharedStats) {
     }
 }
 
+/// 剪貼簿還沒送完時，鍵盤（例如 Ctrl+V）要等它；一旦有操作在等，後面的也要照順序等
+fn must_wait(m: &ClientMsg, clip_pending: bool, holding: bool) -> bool {
+    match m {
+        ClientMsg::Ack => false,
+        ClientMsg::Key { .. } | ClientMsg::Text { .. } => clip_pending,
+        _ => clip_pending && holding,
+    }
+}
+
 async fn run(
     addr: String,
     password: String,
     ev: std_mpsc::Sender<NetEvent>,
-    mut cmds: mpsc::UnboundedReceiver<ClientMsg>,
+    mut cmds: mpsc::UnboundedReceiver<Out>,
     ctx: egui::Context,
     stats: SharedStats,
 ) -> anyhow::Result<()> {
@@ -150,6 +169,10 @@ async fn run(
     let to_msg = |m: &ClientMsg| Message::text(serde_json::to_string(m).unwrap());
     sink.send(to_msg(&ClientMsg::Auth { password })).await?;
     let mut name = String::new();
+    let mut version = 0;
+    // 還沒送完的剪貼簿，以及要等它送完才能送的操作
+    let mut chunks = std::collections::VecDeque::<Vec<u8>>::new();
+    let mut held = Vec::<ClientMsg>::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sample = (Instant::now(), 0);
@@ -176,18 +199,39 @@ async fn run(
                 ctx.request_repaint();
             },
             cmd = cmds.recv() => match cmd {
-                Some(c) => sink.send(to_msg(&c)).await?,
+                Some(Out::Msg(m)) => {
+                    if must_wait(&m, !chunks.is_empty(), !held.is_empty()) {
+                        held.push(m);
+                    } else {
+                        sink.send(to_msg(&m)).await?;
+                    }
+                }
+                Some(Out::Clip(c)) => match taildesk_clip::pack(&c) {
+                    Ok(c) => chunks.extend(c),
+                    Err(e) => eprintln!("{e:#}"),
+                },
                 None => {
                     let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
                     return Ok(());
+                }
+            },
+            // 一次只送一小段，中間照常收畫面、送滑鼠
+            _ = std::future::ready(()), if !chunks.is_empty() => {
+                if let Some(c) = chunks.pop_front() {
+                    sink.send(Message::binary(c)).await?;
+                }
+                if chunks.is_empty() {
+                    for m in held.drain(..) {
+                        sink.send(to_msg(&m)).await?;
+                    }
                 }
             },
             msg = stream.next() => {
                 let Some(msg) = msg else { anyhow::bail!("連線已關閉") };
                 match msg? {
                     Message::Text(t) => match serde_json::from_str::<HostMsg>(t.as_str()) {
-                        Ok(HostMsg::Hello { name: n, .. }) => name = n,
-                        Ok(HostMsg::AuthOk { w, h }) => { let _ = ev.send(NetEvent::Connected { name: name.clone(), w, h }); }
+                        Ok(HostMsg::Hello { name: n, version: v }) => (name, version) = (n, v),
+                        Ok(HostMsg::AuthOk { w, h }) => { let _ = ev.send(NetEvent::Connected { name: name.clone(), w, h, clip: version >= taildesk_clip::MIN_VERSION }); }
                         Ok(HostMsg::AuthFail { msg }) => {
                             let _ = ev.send(NetEvent::AuthFail(msg));
                             ctx.request_repaint();
@@ -247,4 +291,20 @@ fn decode_jpeg(data: &[u8]) -> anyhow::Result<ColorImage> {
 pub fn silent_stats(t: Duration) -> SharedStats {
     let past = Instant::now().checked_sub(t);
     Arc::new(Mutex::new(Stats { ping_sent: past, last_rx: past, ..Default::default() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_wait_for_clipboard() {
+        let key = ClientMsg::Key { code: "KeyV".into(), down: true };
+        let mv = ClientMsg::Move { x: 1, y: 1 };
+        assert!(!must_wait(&key, false, false));
+        assert!(must_wait(&key, true, false));
+        assert!(!must_wait(&mv, true, false), "滑鼠不用等圖片傳完");
+        assert!(must_wait(&mv, true, true), "前面有按鍵在等，順序不能亂");
+        assert!(!must_wait(&ClientMsg::Ack, true, true));
+    }
 }

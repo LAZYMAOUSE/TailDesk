@@ -63,6 +63,26 @@ pub fn unmark(hwnd: HWND, host: &HostEntry) {
     unsafe { RemovePropW(hwnd, prop_name(host).as_ptr()) };
 }
 
+fn clip_prop(host: &HostEntry) -> Vec<u16> {
+    let key = taildesk_proto::normalize_addr(&host.addr).to_lowercase();
+    format!("TailDesk.clip.{key}").encode_utf16().take(250).chain([0]).collect()
+}
+
+/// 這一版（編號 `seq`）的本機剪貼簿是否已由這台主機的某個視窗送過。
+/// 不能每個視窗各送一次：使用者可能已經在遠端複製了別的東西，會被舊內容蓋掉。
+pub fn clip_sent(own: HWND, host: &HostEntry, seq: u32) -> bool {
+    let name = clip_prop(host);
+    let has = |h: HWND| unsafe { GetPropW(h, name.as_ptr()) as usize == seq as usize };
+    has(own) || siblings(own, host).iter().any(|w| has(w.hwnd))
+}
+
+pub fn mark_clip(own: HWND, host: &HostEntry, seq: u32) {
+    let name = clip_prop(host);
+    for h in std::iter::once(own).chain(siblings(own, host).iter().map(|w| w.hwnd)) {
+        unsafe { SetPropW(h, name.as_ptr(), seq as usize as _) };
+    }
+}
+
 /// 這台主機的其他視窗（不含 `own`）
 pub fn siblings(own: HWND, host: &HostEntry) -> Vec<Window> {
     struct Found {

@@ -89,6 +89,10 @@ struct Session {
     wheel: Vec2,
     fullscreen: bool,
     bar: AutoBar,
+    /// 主機支援剪貼簿
+    clip: bool,
+    /// 已經處理過的本機剪貼簿編號
+    clip_seq: u32,
     /// 完整工具列需要的寬度；視窗比它窄就收成「☰」選單
     bar_width: f32,
     monitors: usize,
@@ -138,6 +142,8 @@ impl Session {
             wheel: Vec2::ZERO,
             fullscreen: false,
             bar: AutoBar::default(),
+            clip: false,
+            clip_seq: 0,
             bar_width: 0.0,
             monitors: 1,
             monitor: 0,
@@ -531,6 +537,7 @@ impl eframe::App for App {
             self.connect_ui(ui);
             return;
         };
+        sync_clipboard(ui.ctx(), &mut s); // 要在處理按鍵之前，Ctrl+V 才會貼到新內容
         let outcome = session_ui(ui, &mut s, &mut self.cfg);
         if let Some(m) = s.toggle_window.take() {
             if s.toggle_window(m, self.exe.as_deref()) {
@@ -579,7 +586,8 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
     }
     while let Ok(ev) = s.conn.rx.try_recv() {
         match ev {
-            net::NetEvent::Connected { name, w, h } => {
+            net::NetEvent::Connected { name, w, h, clip } => {
+                s.clip = clip;
                 s.connected = true;
                 s.ever_connected = true;
                 s.retries = 0;
@@ -1156,18 +1164,27 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
 }
 
 fn read_clipboard_text() -> Option<String> {
-    // 用 PowerShell 讀剪貼簿，避免額外依賴
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    match taildesk_clip::read() {
+        Ok(Some(taildesk_clip::Clip::Text(t))) => Some(t.replace("\r\n", "\n")),
+        _ => None,
     }
-    let out = cmd.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-    let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
-    (!text.is_empty()).then_some(text)
+}
+
+/// 操作這個視窗時，把本機新複製的文字或圖片放進遠端的剪貼簿
+fn sync_clipboard(ctx: &egui::Context, s: &mut Session) {
+    let Some(hwnd) = s.hwnd.filter(|_| s.connected && s.clip) else { return };
+    let seq = taildesk_clip::sequence();
+    if seq == s.clip_seq || !ctx.input(|i| i.focused) {
+        return;
+    }
+    if !extra::clip_sent(hwnd, &s.host, seq) {
+        match taildesk_clip::read() {
+            Ok(c) => c.into_iter().for_each(|c| s.conn.send_clip(c)),
+            Err(_) => return ctx.request_repaint_after(Duration::from_millis(100)), // 正被其他程式使用
+        }
+        extra::mark_clip(hwnd, &s.host, seq);
+    }
+    s.clip_seq = seq;
 }
 
 /// 載入系統的中文字型（微軟正黑體），否則中文會變方塊

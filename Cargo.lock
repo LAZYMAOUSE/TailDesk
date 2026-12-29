@@ -2140,6 +2140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "taildesk-clip"
+version = "0.1.17"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "taildesk-host"
 version = "0.1.17"
 dependencies = [
@@ -2150,6 +2159,7 @@ dependencies = [
  "jpeg-encoder",
  "serde",
  "serde_json",
+ "taildesk-clip",
  "taildesk-proto",
  "taildesk-update",
  "tokio",
@@ -2189,6 +2199,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "taildesk-clip",
  "taildesk-proto",
  "taildesk-update",
  "tokio",

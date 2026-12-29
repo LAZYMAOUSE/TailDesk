@@ -13,7 +13,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 47300;
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2：支援剪貼簿（見 crates/clip）
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_IN_FLIGHT: u32 = 2;
 
 /// 二進位訊息類型：畫面更新

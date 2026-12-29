@@ -1,0 +1,16 @@
+[package]
+name = "taildesk-clip"
+description = "TailDesk 剪貼簿：讀寫文字與圖片、壓縮分段傳送"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+flate2 = "1.1"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_StationsAndDesktops"] }

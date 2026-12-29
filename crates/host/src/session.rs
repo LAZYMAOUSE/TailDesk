@@ -18,6 +18,12 @@ enum CapCmd {
     Config { quality: Option<u8>, fps: Option<u8> },
 }
 
+/// 輸入執行緒依序處理的工作；剪貼簿也放在這裡，後面的 Ctrl+V 才會貼到新內容
+enum Input {
+    Msg(ClientMsg),
+    Clip(taildesk_clip::Clip),
+}
+
 fn monitors_msg(current: i32) -> Message {
     json(&HostMsg::Monitors { list: capture::monitors(), current })
 }
@@ -81,13 +87,22 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     });
 
     // ── 輸入注入執行緒（每次注入前跟著切到目前的輸入桌面：UAC / 鎖定畫面也能操作） ──
-    let (in_tx, in_rx) = std_mpsc::channel::<ClientMsg>();
+    let (in_tx, in_rx) = std_mpsc::channel::<Input>();
     let in_area = area.clone();
     let input_thread = std::thread::Builder::new().name("input".into()).spawn(move || {
         let mut desk = DesktopSync::new();
         let mut injector = Injector::new();
         while let Ok(m) = in_rx.recv() {
             desk.sync();
+            let m = match m {
+                Input::Msg(m) => m,
+                Input::Clip(c) => {
+                    if let Err(e) = taildesk_clip::write(&c) {
+                        tlog!("剪貼簿：{e:#}");
+                    }
+                    continue;
+                }
+            };
             if m == ClientMsg::CtrlAltDel {
                 desktop::request_ctrl_alt_del();
             } else {
@@ -100,11 +115,20 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     })?;
 
     // ── 接收訊息 ──
+    let mut clip = taildesk_clip::Assembler::default();
     let result: anyhow::Result<()> = async {
         while let Some(msg) = stream.next().await {
             let msg = msg?;
             let text = match &msg {
                 Message::Text(t) => t.as_str(),
+                Message::Binary(b) => {
+                    match clip.push(b) {
+                        Ok(Some(c)) => drop(in_tx.send(Input::Clip(c))),
+                        Ok(None) => {}
+                        Err(e) => tlog!("[{peer}] {e:#}"),
+                    }
+                    continue;
+                }
                 Message::Close(_) => break,
                 _ => continue,
             };
@@ -128,7 +152,7 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
                 }
                 ClientMsg::Auth { .. } => {}
                 other => {
-                    let _ = in_tx.send(other);
+                    let _ = in_tx.send(Input::Msg(other));
                 }
             }
             if writer.is_finished() {
