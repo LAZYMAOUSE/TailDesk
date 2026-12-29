@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use taildesk_proto::{ClientMsg, MAX_IN_FLIGHT};
+use taildesk_proto::{ClientMsg};
 use windows_sys::Win32::Foundation::HWND;
 
 // ───────────────────────── 設定檔 ─────────────────────────
@@ -108,8 +108,12 @@ struct Session {
     toggle_window: Option<i32>,
     /// 拖曳在另一個視窗上放開：等那邊的游標位置先送到，再送出放開（時間、按鍵）
     release_at: Option<(Instant, u8)>,
-    /// 最小化期間丟掉了畫面，還原時要請主機重送整張
+    /// 目前的遠端畫面。最小化時不能更新材質（不會重繪，更新會一直堆積），就只更新這份
+    screen: ColorImage,
+    /// 最小化期間畫面有更新，還原時要把 `screen` 放進材質
     stale: bool,
+    /// 按了重新整理：什麼時候按的、整張畫面到了沒
+    refreshing: Option<(Instant, bool)>,
 }
 
 impl Session {
@@ -144,8 +148,36 @@ impl Session {
             opening: Vec::new(),
             toggle_window: None,
             release_at: None,
+            screen: ColorImage::filled([0, 0], Color32::BLACK),
             stale: false,
+            refreshing: None,
         }
+    }
+
+    fn reconnect(&mut self, ctx: &egui::Context) {
+        self.connected = false;
+        self.retry_at = None;
+        self.refreshing = None;
+        self.release_at = None;
+        self.pressed.clear();
+        self.status = "重新連線中…".into();
+        self.conn = net::spawn(self.host.addr.clone(), self.host.password.clone(), ctx.clone());
+    }
+
+    /// 重新整理：連線正常就請主機重送整張畫面；已經卡住的話送了也到不了，直接重新連線
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let stuck = self.conn.stats.lock().unwrap().silent_for(Duration::from_secs(3));
+        if self.retry_at.is_some() || (self.connected && stuck) {
+            self.reconnect(ctx);
+        } else if self.connected {
+            self.send(ClientMsg::Refresh);
+            self.refreshing = Some((Instant::now(), false));
+        }
+    }
+
+    /// 還在等重新整理的畫面（至少顯示 0.4 秒讓人看得出有反應，最多等 15 秒）
+    fn is_refreshing(&self) -> bool {
+        self.refreshing.is_some_and(|(t, done)| t.elapsed() < Duration::from_millis(if done { 400 } else { 15_000 }))
     }
 
     fn send(&self, m: ClientMsg) {
@@ -241,6 +273,7 @@ impl Session {
                 TextureOptions::LINEAR,
             ));
             self.size = size;
+            self.screen = ColorImage::filled(size, Color32::BLACK);
         }
     }
 }
@@ -525,13 +558,21 @@ fn remember_host(cfg: &mut ViewerConfig, host: &HostEntry) {
     cfg.save();
 }
 
-/// 處理網路事件與自動重連。`hidden`（最小化）時丟掉畫面且不回 ack，主機就幾乎不再送畫面。
+/// 把一塊畫面貼到整張畫面上
+fn blit(dst: &mut ColorImage, pos: [usize; 2], src: &ColorImage) {
+    let ([dw, _], [w, _]) = (dst.resolution(), src.resolution());
+    for (i, row) in src.pixels().chunks_exact(w.max(1)).enumerate() {
+        let at = (pos[1] + i) * dw + pos[0];
+        dst.pixels_mut()[at..at + w].copy_from_slice(row);
+    }
+}
+
+/// 處理網路事件與自動重連。`hidden`（最小化）時照常接收，還原時立刻就是最新畫面。
 fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden: bool) -> Outcome {
     if s.stale && !hidden {
         s.stale = false;
-        s.send(ClientMsg::Refresh);
-        for _ in 0..MAX_IN_FLIGHT {
-            s.send(ClientMsg::Ack); // 補回最小化期間沒回的 ack（主機端有上限，多送無妨）
+        if let Some(tex) = &mut s.tex {
+            tex.set(s.screen.clone(), TextureOptions::LINEAR);
         }
     }
     while let Ok(ev) = s.conn.rx.try_recv() {
@@ -565,15 +606,23 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(s.title()));
             }
             net::NetEvent::Size { w, h } => s.ensure_texture(ctx, w, h),
-            net::NetEvent::Frame { .. } if hidden => s.stale = true,
             net::NetEvent::Frame { cursor, rects } => {
                 s.cursor = cursor;
                 // 畫面真的收下才回 ack，UI 來不及處理時主機會自動放慢
                 s.send(ClientMsg::Ack);
+                let area: usize = rects.iter().map(|(_, i)| i.resolution()[0] * i.resolution()[1]).sum();
+                if let Some((_, done)) = &mut s.refreshing {
+                    *done |= area >= s.size[0] * s.size[1];
+                }
                 if let Some(tex) = &mut s.tex {
                     for (pos, img) in rects {
                         if pos[0] + img.resolution()[0] <= s.size[0] && pos[1] + img.resolution()[1] <= s.size[1] {
-                            tex.set_partial(pos, img, TextureOptions::LINEAR);
+                            blit(&mut s.screen, pos, &img);
+                            if hidden {
+                                s.stale = true;
+                            } else {
+                                tex.set_partial(pos, img, TextureOptions::LINEAR);
+                            }
                         }
                     }
                 }
@@ -581,7 +630,6 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
             net::NetEvent::AuthFail(msg) => return Outcome::Back(format!("驗證失敗：{msg}")),
             net::NetEvent::Disconnected(msg) => {
                 s.connected = false;
-                s.stale = false;
                 if !s.ever_connected {
                     let msg = if msg.is_empty() { "無法連線".into() } else { msg };
                     return Outcome::Back(format!("無法連線到 {}：{msg}\n請確認 Tailscale 已連線、Host 已啟動。", s.host.addr));
@@ -595,9 +643,7 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
     }
     if let Some(t) = s.retry_at {
         if Instant::now() >= t {
-            s.retry_at = None;
-            s.status = "重新連線中…".into();
-            s.conn = net::spawn(s.host.addr.clone(), s.host.password.clone(), ctx.clone());
+            s.reconnect(ctx);
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -641,9 +687,36 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
         }
         screen_windows(ui, s);
     }
-    if ui.button("🔄").on_hover_text("重新整理畫面").clicked() {
-        s.send(ClientMsg::Refresh);
+    if s.is_refreshing() {
+        ui.add(egui::Spinner::new().size(ui.spacing().interact_size.y)).on_hover_text("正在接收整張畫面…");
+    } else if ui.button("🔄").on_hover_text("重新整理畫面；連線卡住時會重新連線").clicked() {
+        s.refresh(ui.ctx());
     }
+}
+
+const NET_WIDTH: f32 = 130.0;
+
+fn speed_text(bps: f64) -> String {
+    if bps >= 999_500.0 { format!("{:.1} Mbps", bps / 1e6) } else { format!("{:.0} Kbps", bps / 1e3) }
+}
+
+/// Ping 與目前的接收速度；寬度固定，數字變動時其他按鈕才不會跟著移動
+fn net_label(ui: &mut egui::Ui, s: &Session) {
+    let (ping, bps) = {
+        let st = s.conn.stats.lock().unwrap();
+        (st.ping().filter(|_| s.connected), st.bps)
+    };
+    let v = ui.visuals();
+    let (text, color) = match ping.map(|p| p.as_millis()) {
+        None => ("– ms".to_string(), v.weak_text_color()),
+        Some(ms) => {
+            let color = if ms >= 300 { v.error_fg_color } else if ms >= 120 { v.warn_fg_color } else { v.text_color() };
+            (format!("{} ms · {}", ms.max(1), speed_text(bps)), color)
+        }
+    };
+    let tip = "Ping：送到遠端再回來的時間，越小越順（正在傳畫面時會比較高）\n速度：目前實際收到的資料量，不是網路上限；畫面沒有變動時會接近 0";
+    ui.add_sized([NET_WIDTH, ui.spacing().interact_size.y], egui::Label::new(egui::RichText::new(text).color(color)).truncate())
+        .on_hover_text(tip);
 }
 
 /// 放大縮小：－ 倍率 ＋（按倍率回到剛好放進視窗）
@@ -723,6 +796,7 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
             ui.horizontal(|ui| {
                 if avail >= s.bar_width {
                     ui.label(title);
+                    net_label(ui, s);
                     ui.separator();
                     bar_tools(ui, s, cfg);
                     outcome = bar_window_buttons(ui, s, true);
@@ -731,6 +805,9 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                     let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                     egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
                     outcome = bar_window_buttons(ui, s, false);
+                    if ui.available_width() > NET_WIDTH {
+                        net_label(ui, s);
+                    }
                     ui.add(egui::Label::new(title).truncate());
                 }
             });
@@ -1101,6 +1178,36 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "畫面區沒有跟著縮放，或中斷鈕被切掉：{bad:?}");
+    }
+
+    #[test]
+    fn blit_places_block() {
+        let mut dst = ColorImage::filled([4, 3], Color32::BLACK);
+        blit(&mut dst, [2, 1], &ColorImage::filled([2, 2], Color32::WHITE));
+        let lit: Vec<usize> = (0..12).filter(|&i| dst.pixels()[i] == Color32::WHITE).collect();
+        assert_eq!(lit, [6, 7, 10, 11]);
+    }
+
+    /// 連線正常時請主機重送；卡住時直接重新連線
+    #[test]
+    fn refresh_reconnects_when_stuck() {
+        let ctx = egui::Context::default();
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        s.connected = true;
+        s.refresh(&ctx);
+        assert!(s.connected && s.is_refreshing());
+        s.conn.stats = net::silent_stats(Duration::from_secs(5));
+        s.refresh(&ctx);
+        assert!(!s.connected && !s.is_refreshing());
+        assert!(!s.conn.stats.lock().unwrap().silent_for(Duration::from_secs(3)), "要換成新的連線");
+    }
+
+    #[test]
+    fn speed_units() {
+        assert_eq!(speed_text(0.0), "0 Kbps");
+        assert_eq!(speed_text(850_000.0), "850 Kbps");
+        assert_eq!(speed_text(999_900.0), "1.0 Mbps");
+        assert_eq!(speed_text(12_340_000.0), "12.3 Mbps");
     }
 
     fn frame(ctx: &egui::Context, app: &mut App, time: f64, events: Vec<Event>) -> egui::FullOutput {

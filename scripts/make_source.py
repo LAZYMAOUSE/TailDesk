@@ -49,7 +49,7 @@ def main() -> None:
                 "versions": [
                     {
                         "version": version,
-                        "buildVersion": "17",
+                        "buildVersion": "18",
                         "date": today,
                         "localizedDescription": f"TailDesk v{version}",
                         "downloadURL": download,
