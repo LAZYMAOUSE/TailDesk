@@ -33,11 +33,13 @@ struct ViewerConfig {
     quality: u8,
     fps: u8,
     auto_update: bool,
+    /// 釘選工具列；沒釘選時自動隱藏，滑鼠移到畫面最上緣才顯示
+    pin_bar: bool,
 }
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { hosts: Vec::new(), quality: 75, fps: 30, auto_update: true }
+        Self { hosts: Vec::new(), quality: 75, fps: 30, auto_update: true, pin_bar: true }
     }
 }
 
@@ -86,7 +88,7 @@ struct Session {
     pressed: HashSet<String>,
     wheel: Vec2,
     fullscreen: bool,
-    show_bar: bool,
+    bar: AutoBar,
     /// 完整工具列需要的寬度；視窗比它窄就收成「☰」選單
     bar_width: f32,
     monitors: usize,
@@ -135,7 +137,7 @@ impl Session {
             pressed: HashSet::new(),
             wheel: Vec2::ZERO,
             fullscreen: false,
-            show_bar: true,
+            bar: AutoBar::default(),
             bar_width: 0.0,
             monitors: 1,
             monitor: 0,
@@ -766,8 +768,13 @@ fn screen_windows(ui: &mut egui::Ui, s: &mut Session) {
     ui.ctx().request_repaint_after(Duration::from_millis(500));
 }
 
-/// 全螢幕與中斷：視窗再窄也直接看得到；`text` 為 false 時只顯示圖示
-fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, text: bool) -> Outcome {
+/// 釘選、全螢幕與中斷：視窗再窄也直接看得到；`text` 為 false 時只顯示圖示
+fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, text: bool) -> Outcome {
+    let tip = if cfg.pin_bar { "取消釘選：工具列自動隱藏，滑鼠移到畫面最上緣才顯示" } else { "釘選：工具列一直顯示" };
+    if ui.add(egui::Button::new("📌").selected(cfg.pin_bar)).on_hover_text(tip).clicked() {
+        cfg.pin_bar = !cfg.pin_bar;
+        cfg.save();
+    }
     let full = match (s.fullscreen, text) {
         (true, true) => "🗗 視窗",
         (true, false) => "🗗",
@@ -786,32 +793,100 @@ fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, text: bool) -> Outcome
     Outcome::Stay
 }
 
+/// 沒釘選的工具列：滑鼠停在最上緣就顯示，離開工具列就隱藏
+struct AutoBar {
+    open: bool,
+    /// 從什麼時候開始符合切換條件（稍等一下才切換，滑鼠只是經過時不會閃）
+    since: Option<f64>,
+    height: f32,
+    /// 剛連上時多顯示一下，讓人知道工具列在哪裡
+    first: bool,
+}
+
+impl Default for AutoBar {
+    fn default() -> Self {
+        Self { open: true, since: None, height: 25.0, first: true }
+    }
+}
+
+impl AutoBar {
+    fn update(&mut self, ctx: &egui::Context) -> bool {
+        let top = ctx.content_rect().min.y;
+        let (now, down) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        let y = ctx.pointer_hover_pos().map(|p| p.y - top);
+        let want = if self.open {
+            // 選單開著時不能收
+            egui::Popup::is_any_open(ctx) || y.is_some_and(|y| y <= self.height + 6.0)
+        } else {
+            !down && y.is_some_and(|y| y <= 3.0)
+        };
+        if want == self.open {
+            self.since = None;
+            return self.open;
+        }
+        let wait = match (self.open, self.first) {
+            (true, true) => 2.0,
+            (true, false) => 0.4,
+            (false, _) => 0.15,
+        };
+        let left = wait - (now - *self.since.get_or_insert(now));
+        if left <= 0.0 {
+            self.open = want;
+            self.since = None;
+            self.first = false;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
+        self.open
+    }
+}
+
+fn bar_row(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
+    let mut outcome = Outcome::Stay;
+    let avail = ui.available_width();
+    let title = format!("🖥 {}", if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
+    ui.horizontal(|ui| {
+        if avail >= s.bar_width {
+            ui.label(title);
+            net_label(ui, s);
+            ui.separator();
+            bar_tools(ui, s, cfg);
+            outcome = bar_window_buttons(ui, s, cfg, true);
+            s.bar_width = ui.min_rect().width();
+        } else {
+            let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
+            outcome = bar_window_buttons(ui, s, cfg, false);
+            if ui.available_width() > NET_WIDTH {
+                net_label(ui, s);
+            }
+            ui.add(egui::Label::new(title).truncate());
+        }
+    });
+    outcome
+}
+
 fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     // ── 工具列 ──
     let mut outcome = Outcome::Stay;
-    if s.show_bar {
-        egui::Panel::top("bar").show(ui, |ui| {
-            let avail = ui.available_width();
-            let title = format!("🖥 {}", if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
-            ui.horizontal(|ui| {
-                if avail >= s.bar_width {
-                    ui.label(title);
-                    net_label(ui, s);
-                    ui.separator();
-                    bar_tools(ui, s, cfg);
-                    outcome = bar_window_buttons(ui, s, true);
-                    s.bar_width = ui.min_rect().width();
-                } else {
-                    let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                    egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
-                    outcome = bar_window_buttons(ui, s, false);
-                    if ui.available_width() > NET_WIDTH {
-                        net_label(ui, s);
-                    }
-                    ui.add(egui::Label::new(title).truncate());
-                }
+    let ctx = ui.ctx().clone();
+    if cfg.pin_bar {
+        s.bar.open = true; // 取消釘選時先留著，滑鼠移開才收
+        s.bar.since = None;
+        egui::Panel::top("bar").show(ui, |ui| outcome = bar_row(ui, s, cfg));
+    } else if s.bar.update(&ctx) {
+        // 浮在畫面上，顯示與隱藏時遠端畫面不會跟著跳動
+        let screen = ctx.content_rect();
+        let area = egui::Area::new(egui::Id::unique("auto-bar")).order(egui::Order::Middle).fixed_pos(screen.min);
+        let shown = area.show(&ctx, |ui| {
+            let frame = egui::Frame::side_top_panel(ui.style());
+            let margin = frame.total_margin().sum().x;
+            frame.show(ui, |ui| {
+                ui.set_width(screen.width() - margin);
+                outcome = bar_row(ui, s, cfg);
             });
         });
+        s.bar.height = shown.response.rect.height();
     }
     if matches!(outcome, Outcome::Back(_)) {
         return outcome;
@@ -904,7 +979,8 @@ fn edge_pan(ui: &egui::Ui, s: &mut Session, view: Rect, inner: Rect) {
     if s.zoom <= 1.0 || ui.ctx().input(|i| i.pointer.any_down()) {
         return; // 按著滑鼠時不捲，免得拖曳選取時畫面亂跑
     }
-    let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| inner.contains(*p)) else { return };
+    let on_screen = |p: &egui::Pos2| inner.contains(*p) && ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id());
+    let Some(p) = ui.ctx().pointer_hover_pos().filter(on_screen) else { return };
     let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
     let mut dir = Vec2::ZERO;
     if p.x < inner.min.x + EDGE { dir.x = 1.0 }
@@ -944,6 +1020,9 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
             (v.y.round() as i32).clamp(0, size[1] as i32 - 1),
         )
     };
+    // 選單、自動隱藏的工具列等浮在畫面上的東西，點它們不能同時點到遠端
+    let layer = ui.layer_id();
+    let covered = |p: egui::Pos2| ctx.layer_id_at(p).is_some_and(|l| l != layer);
     let ppp = ctx.pixels_per_point();
     // 按住滑鼠拖到同主機的另一個視窗上時，把位置轉交給它（見 extra.rs）
     let drag_to_sibling = |s: &Session, p: egui::Pos2| {
@@ -972,6 +1051,9 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
     for ev in events {
         match ev {
             Event::PointerMoved(p) => {
+                if s.pressed.is_empty() && covered(p) {
+                    continue;
+                }
                 if input_rect.contains(p) {
                     let r = to_remote(p);
                     if r != s.last_move {
@@ -991,7 +1073,7 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
                 };
                 let key = format!("mouse{b}");
                 if pressed {
-                    if !input_rect.contains(pos) {
+                    if !input_rect.contains(pos) || covered(pos) {
                         continue;
                     }
                     let r = to_remote(pos);
@@ -1180,6 +1262,66 @@ mod tests {
         assert!(bad.is_empty(), "畫面區沒有跟著縮放，或中斷鈕被切掉：{bad:?}");
     }
 
+    /// 沒釘選時：移到最上緣才顯示、移開就收；畫面不跳動；點工具列不會點到遠端
+    #[test]
+    fn unpinned_bar_auto_hides() {
+        let ctx = egui::Context::default();
+        setup_fonts(&ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        s.ensure_texture(&ctx, 1920, 1080);
+        s.connected = true;
+        let mut cfg = ViewerConfig { pin_bar: false, ..Default::default() };
+        let mut t = 0.0;
+        // 送出事件後再跑 `secs` 秒
+        let mut step = |s: &mut Session, secs: f64, mut events: Vec<Event>| {
+            let end = t + secs;
+            while t <= end {
+                t += 0.016;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1280.0, 720.0))),
+                    time: Some(t),
+                    events: std::mem::take(&mut events),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    session_ui(ui, s, &mut cfg);
+                })
+                .textures_delta
+                .clear();
+                assert_eq!(s.view.height(), 720.0, "遠端畫面要用滿整個視窗、不能跳動");
+            }
+        };
+        let moved = |x, y| vec![Event::PointerMoved(pos2(x, y))];
+        let btn = |p, pressed| vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() }];
+        step(&mut s, 1.0, vec![]);
+        assert!(s.bar.open, "剛連上要先顯示一下");
+        step(&mut s, 1.5, moved(600.0, 300.0));
+        assert!(!s.bar.open, "之後自動收起");
+        // 只是經過上緣不顯示，停一下才顯示
+        step(&mut s, 0.05, moved(600.0, 1.0));
+        step(&mut s, 0.3, moved(600.0, 100.0));
+        assert!(!s.bar.open);
+        step(&mut s, 0.3, moved(600.0, 1.0));
+        assert!(s.bar.open);
+        // 停在工具列上不收；點它不會點到遠端
+        let on_bar = pos2(1270.0, 12.0);
+        step(&mut s, 1.0, moved(on_bar.x, on_bar.y));
+        assert!(s.bar.open);
+        step(&mut s, 0.0, btn(on_bar, true));
+        assert!(s.pressed.is_empty(), "點工具列不能點到遠端");
+        step(&mut s, 0.0, btn(on_bar, false));
+        // 移開就收；收起後同一個位置點得到遠端
+        step(&mut s, 0.8, moved(600.0, 300.0));
+        assert!(!s.bar.open);
+        let p = pos2(600.0, 12.0);
+        step(&mut s, 0.0, moved(p.x, p.y));
+        step(&mut s, 0.0, btn(p, true));
+        assert!(s.pressed.contains("mouse0"));
+        // 按著拖到最上緣（例如把遠端視窗最大化）不會跳出來
+        step(&mut s, 0.5, moved(600.0, 1.0));
+        assert!(!s.bar.open);
+    }
+
     #[test]
     fn blit_places_block() {
         let mut dst = ColorImage::filled([4, 3], Color32::BLACK);
@@ -1343,7 +1485,7 @@ mod tests {
         setup_fonts(&ctx);
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         let font = egui::FontId::proportional(14.0);
-        let missing: Vec<char> = "☰⛶✏✖▶💾📋🔄🖥🖵🗑🗗"
+        let missing: Vec<char> = "☰⛶✏✖▶💾📋🔄🖥🖵🗑🗗📌"
             .chars()
             .filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
             .collect();
