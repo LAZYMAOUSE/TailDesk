@@ -7,10 +7,12 @@
 mod extra;
 mod keymap;
 mod net;
+mod theme;
 mod update;
 
 use eframe::egui::{self, pos2, Color32, ColorImage, Event, Key, MouseWheelUnit, PointerButton, Rect, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
+use theme::icon;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -360,13 +362,12 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        ui.add_space(16.0);
-        ui.separator();
+        ui.add_space(12.0);
         match &self.update {
             Some(update::Status::Ready(v)) => {
                 ui.horizontal(|ui| {
-                    ui.colored_label(Color32::from_rgb(74, 222, 128), format!("已更新到 v{v}，下次開啟時生效"));
-                    if ui.button("立即重新啟動").clicked() {
+                    ui.colored_label(theme::OK, format!("已更新到 v{v}，下次開啟時生效"));
+                    if ui.add(theme::primary("立即重新啟動".into())).clicked() {
                         if let Some(Ok(_)) = self.exe.as_ref().map(|e| std::process::Command::new(e).spawn()) {
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -374,7 +375,7 @@ impl App {
                 });
             }
             Some(update::Status::Manual(v)) => {
-                ui.colored_label(Color32::from_rgb(250, 204, 21), format!("有新版 v{v}，但無法自動更換，請手動下載："));
+                ui.colored_label(theme::WARN, format!("有新版 v{v}，但無法自動更換，請手動下載："));
                 let mut url = update::PAGE; // 唯讀、可選取複製
                 ui.add(egui::TextEdit::singleline(&mut url).desired_width(460.0));
             }
@@ -389,7 +390,7 @@ impl App {
                 return; // 已換成新版，等重新啟動
             }
             let checking = self.update_rx.is_some();
-            if ui.add_enabled(!checking && self.exe.is_some(), egui::Button::new("🔄 立即檢查更新")).clicked() {
+            if ui.add_enabled(!checking && self.exe.is_some(), egui::Button::new(format!("{} 立即檢查更新", icon::ARROWS_CLOCKWISE))).clicked() {
                 self.update = None;
                 self.update_rx = self.exe.clone().map(|e| update::spawn(ui.ctx().clone(), e));
             }
@@ -399,10 +400,10 @@ impl App {
             } else {
                 match &self.update {
                     Some(update::Status::Latest) => {
-                        ui.colored_label(Color32::from_rgb(74, 222, 128), "已經是最新版");
+                        ui.colored_label(theme::OK, "已經是最新版");
                     }
                     Some(update::Status::Failed(why)) => {
-                        ui.colored_label(Color32::from_rgb(248, 113, 113), "檢查失敗，請確認網路後再試").on_hover_text(why);
+                        ui.colored_label(theme::ERROR, "檢查失敗，請確認網路後再試").on_hover_text(why);
                     }
                     _ => {}
                 }
@@ -437,85 +438,102 @@ impl App {
 
     fn connect_ui(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| self.connect_form(ui));
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                // 內容置中，太窄時改用捲動
+                let avail = ui.available_width();
+                let width = (avail - 24.0).clamp(300.0, 520.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(((avail - width) / 2.0).max(4.0));
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        self.connect_form(ui);
+                    });
+                });
+            });
         });
     }
 
     fn connect_form(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-        ui.heading("TailDesk 遠端桌面");
-        ui.label(egui::RichText::new("透過 Tailscale 直連你的電腦").weak());
-        ui.add_space(12.0);
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new((logo(ui.ctx()).id(), Vec2::splat(44.0))));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.heading("TailDesk");
+                ui.label(egui::RichText::new("透過 Tailscale 直連你的電腦").weak());
+            });
+        });
+        ui.add_space(18.0);
 
         let mut connect_to = None;
         let mut edit = None;
         if self.cfg.hosts.is_empty() {
-            ui.label("尚未新增主機，請在下方新增。");
+            ui.label(egui::RichText::new("還沒有電腦，在下方輸入位址就能連線。").weak());
         }
         for (i, h) in self.cfg.hosts.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.add_sized([260.0, 34.0], egui::Button::new(format!("🖥  {}", h.display()))).clicked() {
-                    connect_to = Some(h.clone());
-                }
-                ui.label(egui::RichText::new(taildesk_proto::normalize_addr(&h.addr)).weak());
-                if ui.small_button("✏ 編輯").clicked() {
-                    edit = Some(i);
-                }
-            });
+            match host_card(ui, h, self.editing == Some(i)) {
+                Some(CardAction::Connect) => connect_to = Some(h.clone()),
+                Some(CardAction::Edit) => edit = Some(i),
+                None => {}
+            }
         }
         if let Some(i) = edit {
             self.editing = Some(i);
             self.form = self.cfg.hosts[i].clone();
         }
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.label(if self.editing.is_some() { "編輯主機" } else { "新增主機 / 快速連線" });
-        egui::Grid::new("form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label("名稱");
-            ui.add(egui::TextEdit::singleline(&mut self.form.name).hint_text("例：家裡電腦").desired_width(260.0));
-            ui.end_row();
-            ui.label("位址");
-            ui.add(egui::TextEdit::singleline(&mut self.form.addr).hint_text("100.x.y.z 或 MagicDNS 名稱").desired_width(260.0));
-            ui.end_row();
-            ui.label("密碼");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.form.password).password(true).desired_width(260.0));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.form.addr.trim().is_empty() {
-                connect_to = Some(self.form.clone());
-            }
-            ui.end_row();
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if self.editing.is_some() { "編輯電腦" } else { "新增電腦" };
+            ui.label(egui::RichText::new(title).size(16.0).strong());
+            ui.add_space(4.0);
+            let field = |ui: &mut egui::Ui, label: &str, edit: egui::TextEdit<'_>| {
+                ui.label(egui::RichText::new(label).small().weak());
+                let r = ui.add(edit.desired_width(f32::INFINITY).margin(egui::Margin::symmetric(10, 7)));
+                ui.add_space(4.0);
+                r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+            };
+            field(ui, "名稱（可不填）", egui::TextEdit::singleline(&mut self.form.name).hint_text("例：家裡電腦"));
+            let mut enter = field(ui, "位址", egui::TextEdit::singleline(&mut self.form.addr).hint_text("100.x.y.z 或 MagicDNS 名稱"));
+            enter |= field(ui, "密碼", egui::TextEdit::singleline(&mut self.form.password).password(true));
+            ui.add_space(4.0);
             let valid = !self.form.addr.trim().is_empty();
-            if ui.add_enabled(valid, egui::Button::new("💾 儲存")).clicked() {
-                match self.editing {
-                    Some(i) => self.cfg.hosts[i] = self.form.clone(),
-                    None => self.cfg.hosts.push(self.form.clone()),
-                }
-                self.cfg.save();
-                self.form = HostEntry::default();
-                self.editing = None;
-            }
-            if ui.add_enabled(valid, egui::Button::new("▶ 連線")).clicked() {
+            if enter && valid {
                 connect_to = Some(self.form.clone());
             }
-            if let Some(i) = self.editing {
-                if ui.button("🗑 刪除").clicked() {
-                    self.cfg.hosts.remove(i);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(valid, theme::primary(format!("{} 連線", icon::PLUGS_CONNECTED))).clicked() {
+                    connect_to = Some(self.form.clone());
+                }
+                if ui.add_enabled(valid, egui::Button::new(format!("{} 儲存", icon::FLOPPY_DISK))).clicked() {
+                    match self.editing {
+                        Some(i) => self.cfg.hosts[i] = self.form.clone(),
+                        None => self.cfg.hosts.push(self.form.clone()),
+                    }
                     self.cfg.save();
                     self.form = HostEntry::default();
                     self.editing = None;
                 }
-                if ui.button("取消").clicked() {
-                    self.form = HostEntry::default();
-                    self.editing = None;
+                if let Some(i) = self.editing {
+                    if ui.button("取消").clicked() {
+                        self.form = HostEntry::default();
+                        self.editing = None;
+                    }
+                    let delete = egui::RichText::new(format!("{} 刪除", icon::TRASH)).color(theme::ERROR);
+                    if ui.button(delete).clicked() {
+                        self.cfg.hosts.remove(i);
+                        self.cfg.save();
+                        self.form = HostEntry::default();
+                        self.editing = None;
+                    }
                 }
-            }
+            });
         });
         if !self.error.is_empty() {
             ui.add_space(10.0);
-            ui.colored_label(Color32::from_rgb(248, 113, 113), &self.error);
+            ui.colored_label(theme::ERROR, &self.error);
         }
         self.update_ui(ui);
         if let Some(h) = connect_to {
@@ -523,6 +541,56 @@ impl App {
             self.connect(&ctx, h);
         }
     }
+}
+
+/// 程式圖示；只載入一次
+fn logo(ctx: &egui::Context) -> TextureHandle {
+    let id = egui::Id::unique("logo");
+    if let Some(t) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return t;
+    }
+    let i = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon-256.png")).expect("圖示格式錯誤");
+    let img = ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+    let t = ctx.load_texture("logo", img, TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)));
+    ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+    t
+}
+
+enum CardAction {
+    Connect,
+    Edit,
+}
+
+/// 一台電腦：點整張卡片連線，右邊的鉛筆編輯
+fn host_card(ui: &mut egui::Ui, h: &HostEntry, editing: bool) -> Option<CardAction> {
+    let (rect, card) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), egui::Sense::click());
+    let edit_rect = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), Vec2::splat(32.0));
+    let edit = ui.interact(edit_rect, card.id.with("edit"), egui::Sense::click()).on_hover_text("編輯");
+    let hot = card.hovered() || card.has_focus();
+    let border = if editing || card.has_focus() { theme::ACCENT } else { theme::BORDER };
+    let bg = ui.painter();
+    bg.rect(
+        rect,
+        12.0,
+        if hot { theme::CARD_HOVER } else { theme::PANEL },
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let tile = Rect::from_center_size(pos2(rect.left() + 32.0, rect.center().y), Vec2::splat(36.0));
+    bg.rect_filled(tile, 9.0, theme::ACCENT.gamma_multiply(0.25));
+    bg.text(tile.center(), egui::Align2::CENTER_CENTER, icon::DESKTOP, egui::FontId::proportional(20.0), theme::ACCENT_TEXT);
+    // 文字太長時切在編輯鈕前面
+    let text = bg.with_clip_rect(Rect::from_min_max(rect.min, pos2(edit_rect.left() - 8.0, rect.bottom())).intersect(ui.clip_rect()));
+    let x = tile.right() + 14.0;
+    text.text(pos2(x, rect.center().y - 1.0), egui::Align2::LEFT_BOTTOM, h.display(), egui::FontId::proportional(15.0), theme::TEXT);
+    let addr = taildesk_proto::normalize_addr(&h.addr);
+    text.text(pos2(x, rect.center().y + 3.0), egui::Align2::LEFT_TOP, addr, egui::FontId::proportional(12.0), theme::MUTED);
+    let pencil = if edit.hovered() { Color32::WHITE } else { theme::MUTED };
+    bg.text(edit_rect.center(), egui::Align2::CENTER_CENTER, icon::PENCIL_SIMPLE, egui::FontId::proportional(16.0), pencil);
+    if edit.clicked() {
+        return Some(CardAction::Edit);
+    }
+    card.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then_some(CardAction::Connect)
 }
 
 impl HostEntry {
@@ -661,45 +729,71 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
     Outcome::Stay
 }
 
-/// 工具列的設定與按鍵；完整工具列與「☰」選單共用
-fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) {
+/// 工具列按鈕：完整工具列只放圖示（說明在提示裡），選單裡圖示加文字
+fn tool(ui: &mut egui::Ui, glyph: &str, text: &str, tip: &str, labels: bool) -> egui::Response {
+    if labels {
+        ui.add(egui::Button::new(format!("{glyph}  {text}")).min_size(Vec2::new(190.0, 0.0))).on_hover_text(tip)
+    } else {
+        ui.add(icon_button(glyph)).on_hover_text(format!("{text}\n{tip}"))
+    }
+}
+
+fn icon_button(glyph: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(glyph).size(17.0)).min_size(Vec2::new(32.0, 28.0))
+}
+
+/// 工具列的設定與按鍵；完整工具列與「選單」共用（`labels`：選單裡要顯示文字）
+fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, labels: bool) {
     // 拉動滑桿時選單要留著，點到外面才關
     let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    egui::containers::menu::MenuButton::new("⚙ 畫質").config(keep_open).ui(ui, |ui| {
+    let quality = if labels {
+        egui::Button::new(format!("{}  畫質", icon::SLIDERS_HORIZONTAL)).min_size(Vec2::new(190.0, 0.0))
+    } else {
+        icon_button(icon::SLIDERS_HORIZONTAL)
+    };
+    let (r, _) = egui::containers::menu::MenuButton::from_button(quality).config(keep_open).ui(ui, |ui| {
         ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
-        ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("FPS"));
-        if ui.button("套用").clicked() {
+        ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("每秒張數"));
+        if ui.add(theme::primary("套用".into())).clicked() {
             s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
             cfg.save();
         }
     });
+    r.on_hover_text("畫質與每秒張數");
     zoom_buttons(ui, s);
     ui.separator();
-    if ui.button("Win").on_hover_text("按一下 Windows 鍵").clicked() {
+    if tool(ui, icon::WINDOWS_LOGO, "Windows 鍵", "按一下遠端的 Windows 鍵", labels).clicked() {
         tap_combo(s, &["MetaLeft"]);
     }
-    if ui.button("Ctrl+Alt+Del").on_hover_text("需要 Host 以服務模式安裝").clicked() {
+    if tool(ui, icon::LOCK_KEY, "Ctrl+Alt+Del", "需要 Host 以服務模式安裝", labels).clicked() {
         s.send(ClientMsg::CtrlAltDel);
     }
-    if ui.button("工作管理員").clicked() {
+    if tool(ui, icon::PULSE, "工作管理員", "在遠端打開工作管理員", labels).clicked() {
         tap_combo(s, &["ControlLeft", "ShiftLeft", "Escape"]);
     }
-    if ui.button("📋 傳送剪貼簿").on_hover_text("把本機剪貼簿的文字輸入到遠端").clicked() {
+    let tip = if s.clip || !s.connected {
+        "把本機剪貼簿的文字直接打到遠端（給不能貼上的地方用）\n平常複製文字或圖片後，在遠端按 Ctrl+V 就能貼上"
+    } else {
+        "把本機剪貼簿的文字直接打到遠端\n遠端的 Host 版本太舊，更新後才能直接用 Ctrl+V 貼上"
+    };
+    if tool(ui, icon::CLIPBOARD_TEXT, "輸入剪貼簿文字", tip, labels).clicked() {
         if let Some(text) = read_clipboard_text() {
             s.send(ClientMsg::Text { s: text });
         }
     }
     if s.monitors > 1 {
-        let label = if s.monitor < 0 { "🖵 全部螢幕".to_string() } else { format!("🖵 螢幕 {}/{}", s.monitor + 1, s.monitors) };
-        if ui.button(label).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
+        ui.separator();
+        let label = if s.monitor < 0 { "全部".to_string() } else { format!("{}/{}", s.monitor + 1, s.monitors) };
+        if ui.button(format!("{} {label}", icon::MONITOR)).on_hover_text("切換螢幕：1 → 2 → … → 全部").clicked() {
             let next = if s.monitor < 0 { 0 } else if s.monitor + 1 >= s.monitors as i32 { -1 } else { s.monitor + 1 };
             s.select_monitor(next);
         }
         screen_windows(ui, s);
     }
+    ui.separator();
     if s.is_refreshing() {
-        ui.add(egui::Spinner::new().size(ui.spacing().interact_size.y)).on_hover_text("正在接收整張畫面…");
-    } else if ui.button("🔄").on_hover_text("重新整理畫面；連線卡住時會重新連線").clicked() {
+        ui.add_sized([32.0, 28.0], egui::Spinner::new().size(16.0)).on_hover_text("正在接收整張畫面…");
+    } else if tool(ui, icon::ARROWS_CLOCKWISE, "重新整理", "重新整理畫面；連線卡住時會重新連線", labels).clicked() {
         s.refresh(ui.ctx());
     }
 }
@@ -736,7 +830,7 @@ fn zoom_buttons(ui: &mut egui::Ui, s: &mut Session) {
     let percent = (scale * ui.ctx().pixels_per_point() * 100.0).round();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        if ui.add_enabled(s.zoom > 1.0, egui::Button::new("➖")).on_hover_text("縮小（Ctrl+Alt+-）").clicked() {
+        if ui.add_enabled(s.zoom > 1.0, icon_button(icon::MAGNIFYING_GLASS_MINUS)).on_hover_text("縮小（Ctrl+Alt+-）").clicked() {
             s.zoom_at(view, view.center(), 1.0 / 1.25);
         }
         let label = if s.size[0] == 0 { "100%".to_string() } else { format!("{percent}%") };
@@ -744,7 +838,7 @@ fn zoom_buttons(ui: &mut egui::Ui, s: &mut Session) {
         if ui.add(egui::Button::new(label).selected(s.zoom > 1.0)).on_hover_text(tip).clicked() {
             s.zoom_at(view, view.center(), 0.0);
         }
-        if ui.button("➕").on_hover_text("放大（Ctrl+Alt+=）").clicked() {
+        if ui.add(icon_button(icon::MAGNIFYING_GLASS_PLUS)).on_hover_text("放大（Ctrl+Alt+=）").clicked() {
             s.zoom_at(view, view.center(), 1.25);
         }
     });
@@ -756,7 +850,7 @@ fn screen_windows(ui: &mut egui::Ui, s: &mut Session) {
     s.opening.retain(|(m, t)| !open.contains(m) && t.elapsed() < Duration::from_secs(5));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label("🗗 視窗");
+        ui.label(egui::RichText::new(icon::BROWSERS).size(17.0).color(theme::MUTED)).on_hover_text("每個螢幕各開一個視窗");
         for m in 0..s.monitors as i32 {
             let here = m == s.monitor;
             let opening = s.opening.iter().any(|(o, _)| *o == m);
@@ -776,24 +870,19 @@ fn screen_windows(ui: &mut egui::Ui, s: &mut Session) {
     ui.ctx().request_repaint_after(Duration::from_millis(500));
 }
 
-/// 釘選、全螢幕與中斷：視窗再窄也直接看得到；`text` 為 false 時只顯示圖示
-fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, text: bool) -> Outcome {
+/// 釘選、全螢幕與中斷：視窗再窄也直接看得到
+fn bar_window_buttons(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     let tip = if cfg.pin_bar { "取消釘選：工具列自動隱藏，滑鼠移到畫面最上緣才顯示" } else { "釘選：工具列一直顯示" };
-    if ui.add(egui::Button::new("📌").selected(cfg.pin_bar)).on_hover_text(tip).clicked() {
+    if ui.add(icon_button(icon::PUSH_PIN).selected(cfg.pin_bar)).on_hover_text(tip).clicked() {
         cfg.pin_bar = !cfg.pin_bar;
         cfg.save();
     }
-    let full = match (s.fullscreen, text) {
-        (true, true) => "🗗 視窗",
-        (true, false) => "🗗",
-        (false, true) => "⛶ 全螢幕",
-        (false, false) => "⛶",
-    };
-    if ui.button(full).on_hover_text("全螢幕 / 視窗（Ctrl+Alt+Enter）").clicked() {
+    let full = if s.fullscreen { icon::CORNERS_IN } else { icon::CORNERS_OUT };
+    if ui.add(icon_button(full)).on_hover_text("全螢幕 / 視窗（Ctrl+Alt+Enter）").clicked() {
         s.fullscreen = !s.fullscreen;
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
     }
-    if ui.button(if text { "✖ 中斷" } else { "✖" }).on_hover_text("中斷和這台電腦的連線（所有螢幕的視窗）").clicked() {
+    if ui.add(icon_button(icon::SIGN_OUT).fill(theme::ERROR.gamma_multiply(0.22))).on_hover_text("中斷和這台電腦的連線（所有螢幕的視窗）").clicked() {
         s.release_all();
         s.siblings().iter().for_each(extra::close);
         return Outcome::Back(String::new());
@@ -813,7 +902,7 @@ struct AutoBar {
 
 impl Default for AutoBar {
     fn default() -> Self {
-        Self { open: true, since: None, height: 25.0, first: true }
+        Self { open: true, since: None, height: 38.0, first: true }
     }
 }
 
@@ -849,22 +938,27 @@ impl AutoBar {
     }
 }
 
+fn bar_frame() -> egui::Frame {
+    egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 5))
+}
+
 fn bar_row(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     let mut outcome = Outcome::Stay;
     let avail = ui.available_width();
-    let title = format!("🖥 {}", if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
+    let title = format!("{} {}", icon::DESKTOP, if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
     ui.horizontal(|ui| {
         if avail >= s.bar_width {
             ui.label(title);
             net_label(ui, s);
             ui.separator();
-            bar_tools(ui, s, cfg);
-            outcome = bar_window_buttons(ui, s, cfg, true);
+            bar_tools(ui, s, cfg, false);
+            ui.separator();
+            outcome = bar_window_buttons(ui, s, cfg);
             s.bar_width = ui.min_rect().width();
         } else {
             let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            egui::containers::menu::MenuButton::new("☰ 選單").config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg));
-            outcome = bar_window_buttons(ui, s, cfg, false);
+            egui::containers::menu::MenuButton::new(format!("{} 選單", icon::LIST)).config(keep_open).ui(ui, |ui| bar_tools(ui, s, cfg, true));
+            outcome = bar_window_buttons(ui, s, cfg);
             if ui.available_width() > NET_WIDTH {
                 net_label(ui, s);
             }
@@ -881,13 +975,13 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
     if cfg.pin_bar {
         s.bar.open = true; // 取消釘選時先留著，滑鼠移開才收
         s.bar.since = None;
-        egui::Panel::top("bar").show(ui, |ui| outcome = bar_row(ui, s, cfg));
+        egui::Panel::top("bar").frame(bar_frame()).show(ui, |ui| outcome = bar_row(ui, s, cfg));
     } else if s.bar.update(&ctx) {
         // 浮在畫面上，顯示與隱藏時遠端畫面不會跟著跳動
         let screen = ctx.content_rect();
         let area = egui::Area::new(egui::Id::unique("auto-bar")).order(egui::Order::Middle).fixed_pos(screen.min);
         let shown = area.show(&ctx, |ui| {
-            let frame = egui::Frame::side_top_panel(ui.style());
+            let frame = bar_frame();
             let margin = frame.total_margin().sum().x;
             frame.show(ui, |ui| {
                 ui.set_width(screen.width() - margin);
@@ -932,7 +1026,7 @@ fn session_ui(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Out
                 }
             }
             if !s.status.is_empty() {
-                ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &s.status, egui::FontId::proportional(18.0), Color32::from_rgb(250, 204, 21));
+                ui.painter().text(avail.center(), egui::Align2::CENTER_CENTER, &s.status, egui::FontId::proportional(18.0), theme::WARN);
             }
 
             handle_input(ui, s, img_rect, input_rect, scale, hovering);
@@ -1187,22 +1281,20 @@ fn sync_clipboard(ctx: &egui::Context, s: &mut Session) {
     s.clip_seq = seq;
 }
 
-/// 載入系統的中文字型（微軟正黑體），否則中文會變方塊
+/// 載入圖示字型與系統的中文字型（微軟正黑體，否則中文會變方塊），並套用外觀
 fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let candidates = ["msjh.ttc", "msjh.ttf", "msyh.ttc", "mingliu.ttc"];
-    let Some(bytes) = candidates
-        .iter()
-        .find_map(|f| std::fs::read(PathBuf::from(&windir).join("Fonts").join(f)).ok())
-    else {
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("cjk".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().push("cjk".into());
+    if let Some(bytes) = candidates.iter().find_map(|f| std::fs::read(PathBuf::from(&windir).join("Fonts").join(f)).ok()) {
+        fonts.font_data.insert("cjk".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("cjk".into());
+        }
     }
     ctx.set_fonts(fonts);
+    theme::apply(ctx);
 }
 
 fn main() -> eframe::Result {
@@ -1247,7 +1339,7 @@ mod tests {
             out.textures_delta.clear();
             for c in &out.shapes {
                 if let egui::Shape::Text(t) = &c.shape {
-                    if t.galley.text().starts_with('✖') {
+                    if t.galley.text().starts_with(icon::SIGN_OUT) {
                         close = t.visual_bounding_rect();
                     }
                 }
@@ -1404,7 +1496,7 @@ mod tests {
                 t += 0.016;
                 frame(&ctx, app, t, ev);
             };
-            let p = pos2(120.0, 95.0);
+            let p = pos2(640.0, 118.0);
             let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
             step(&mut app, vec![]);
             for i in 0..10 {
@@ -1502,7 +1594,13 @@ mod tests {
         setup_fonts(&ctx);
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         let font = egui::FontId::proportional(14.0);
-        let missing: Vec<char> = "☰⛶✏✖▶💾📋🔄🖥🖵🗑🗗📌"
+        let used = [
+            icon::ARROWS_CLOCKWISE, icon::PLUGS_CONNECTED, icon::FLOPPY_DISK, icon::TRASH, icon::PENCIL_SIMPLE, icon::DESKTOP,
+            icon::SLIDERS_HORIZONTAL, icon::WINDOWS_LOGO, icon::LOCK_KEY, icon::PULSE, icon::CLIPBOARD_TEXT, icon::MONITOR,
+            icon::MAGNIFYING_GLASS_MINUS, icon::MAGNIFYING_GLASS_PLUS, icon::BROWSERS, icon::PUSH_PIN, icon::CORNERS_IN,
+            icon::CORNERS_OUT, icon::SIGN_OUT, icon::LIST,
+        ];
+        let missing: Vec<char> = used.concat()
             .chars()
             .filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
             .collect();

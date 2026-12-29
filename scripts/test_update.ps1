@@ -59,7 +59,26 @@ try {
     Assert '更新後可連線' (Alive)
     Assert '密碼不變' ((Get-Content "$data\host.json" -Raw | ConvertFrom-Json).password -eq 'ci-test-only')
 
-    # 4. 完整移除
+    # 4. 剪貼簿：服務模式（SYSTEM）收到後，使用者要貼得上
+    Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint f);'
+    $ws = [Net.WebSockets.ClientWebSocket]::new()
+    $ws.ConnectAsync('ws://127.0.0.1:47300/ws', $none).Wait()
+    $ws.SendAsync([ArraySegment[byte]]::new($msg), 'Text', $true, $none).Wait()
+    function Send-Clip([byte]$kind, [byte[]]$raw) {
+        $ms = [IO.MemoryStream]::new(); $z = [IO.Compression.DeflateStream]::new($ms, [IO.Compression.CompressionLevel]::Fastest)
+        $z.Write($raw, 0, $raw.Length); $z.Dispose(); $d = $ms.ToArray(); $half = [int]($d.Length / 2)
+        foreach ($part in @(, [byte[]](@(2, $kind, 0) + $d[0..($half - 1)])) + @(, [byte[]](@(2, $kind, 1) + $d[$half..($d.Length - 1)]))) {
+            $ws.SendAsync([ArraySegment[byte]]::new($part), 'Binary', $true, $none).Wait()
+        }
+    }
+    Send-Clip 1 ([Text.Encoding]::UTF8.GetBytes('剪貼簿 test'))
+    Wait-Until '文字貼得上' 10 { (Get-Clipboard -Raw) -eq '剪貼簿 test' }
+    $dib = [byte[]]::new(44); $dib[0] = 40; $dib[4] = 1; $dib[8] = 1; $dib[12] = 1; $dib[14] = 32
+    Send-Clip 2 $dib
+    Wait-Until '圖片貼得上' 10 { [W.U]::IsClipboardFormatAvailable(8) -and -not [W.U]::IsClipboardFormatAvailable(13) }
+    $ws.Abort()
+
+    # 5. 完整移除
     $null | & $exe --uninstall   # 從安裝位置執行，程式要能刪掉自己
     Assert '服務已移除' (-not (Get-Service TailDesk -ErrorAction SilentlyContinue))
     Assert '設定與紀錄已刪除' (-not (Test-Path $data))

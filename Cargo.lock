@@ -596,6 +596,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-phosphor"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "966e90c503befb165ac15d297a7b1ae6efdd57af6bed43aae1063d00eb15dd2c"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "egui-winit"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2141,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-clip"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2150,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-host"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "clap",
@@ -2171,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-proto"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -2179,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-update"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "serde",
@@ -2189,11 +2198,12 @@ dependencies = [
 
 [[package]]
 name = "taildesk-viewer"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "egui-phosphor",
  "futures-util",
  "jpeg-decoder",
  "raw-window-handle",
