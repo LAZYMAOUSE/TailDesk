@@ -739,7 +739,7 @@ fn tool(ui: &mut egui::Ui, glyph: &str, text: &str, tip: &str, labels: bool) -> 
 }
 
 fn icon_button(glyph: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(glyph).size(17.0)).min_size(Vec2::new(32.0, 28.0))
+    egui::Button::new(egui::RichText::new(glyph).size(14.0)).min_size(Vec2::new(26.0, BAR_ROW))
 }
 
 /// 工具列的設定與按鍵；完整工具列與「選單」共用（`labels`：選單裡要顯示文字）
@@ -792,7 +792,7 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, labels:
     }
     ui.separator();
     if s.is_refreshing() {
-        ui.add_sized([32.0, 28.0], egui::Spinner::new().size(16.0)).on_hover_text("正在接收整張畫面…");
+        ui.add_sized([26.0, BAR_ROW], egui::Spinner::new().size(14.0)).on_hover_text("正在接收整張畫面…");
     } else if tool(ui, icon::ARROWS_CLOCKWISE, "重新整理", "重新整理畫面；連線卡住時會重新連線", labels).clicked() {
         s.refresh(ui.ctx());
     }
@@ -850,7 +850,7 @@ fn screen_windows(ui: &mut egui::Ui, s: &mut Session) {
     s.opening.retain(|(m, t)| !open.contains(m) && t.elapsed() < Duration::from_secs(5));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label(egui::RichText::new(icon::BROWSERS).size(17.0).color(theme::MUTED)).on_hover_text("每個螢幕各開一個視窗");
+        ui.label(egui::RichText::new(icon::BROWSERS).size(14.0).color(theme::MUTED)).on_hover_text("每個螢幕各開一個視窗");
         for m in 0..s.monitors as i32 {
             let here = m == s.monitor;
             let opening = s.opening.iter().any(|(o, _)| *o == m);
@@ -902,7 +902,7 @@ struct AutoBar {
 
 impl Default for AutoBar {
     fn default() -> Self {
-        Self { open: true, since: None, height: 38.0, first: true }
+        Self { open: true, since: None, height: 25.0, first: true }
     }
 }
 
@@ -938,12 +938,20 @@ impl AutoBar {
     }
 }
 
+/// 工具列一列的高度；加上邊界與分隔線共 25 點
+const BAR_ROW: f32 = 20.0;
+
 fn bar_frame() -> egui::Frame {
-    egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 5))
+    egui::Frame::NONE.fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 2))
 }
 
 fn bar_row(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig) -> Outcome {
     let mut outcome = Outcome::Stay;
+    // 工具列要矮，才不會佔掉遠端畫面
+    ui.spacing_mut().interact_size.y = BAR_ROW;
+    ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
+    ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+    ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
     let avail = ui.available_width();
     let title = format!("{} {}", icon::DESKTOP, if s.remote_name.is_empty() { s.host.display() } else { s.remote_name.clone() });
     ui.horizontal(|ui| {
@@ -1364,7 +1372,7 @@ mod tests {
         for w in [1600.0, 1000.0, 800.0, 480.0, 320.0, MIN_WINDOW[0], 800.0, 1600.0] {
             let (a, close) = screen_area(&ctx, &mut s, w, 300.0);
             println!("視窗 {w} → 畫面區 {a:?}，中斷鈕 {close:?}，完整工具列 {}", s.bar_width);
-            if (a.width() - w).abs() > 1.0 || a.top() > 60.0 || close.right() > w || !close.is_positive() {
+            if (a.width() - w).abs() > 1.0 || a.top() > 25.0 || close.right() > w || !close.is_positive() {
                 bad.push((w, a, close));
             }
         }
