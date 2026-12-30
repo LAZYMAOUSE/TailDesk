@@ -5,7 +5,7 @@
 //! * Client → Host：JSON 文字訊息（[`ClientMsg`]），網頁與原生客戶端共用。
 //! * Host → Client：
 //!   * JSON 文字訊息（[`HostMsg`]）：握手、解析度變更、錯誤。
-//!   * 二進位訊息：畫面更新（髒區塊 JPEG），格式見 [`encode_frame`]。
+//!   * 二進位訊息：H.264 畫面（[`encode_h264`]），畫面沒變時只送游標位置（[`encode_cursor`]）。
 //!
 //! 流量控制：Client 每處理完一個二進位畫面就回傳 `{"t":"ack"}`，
 //! Host 最多只會有 [`MAX_IN_FLIGHT`] 個未確認的畫面，避免網路慢時延遲越積越多。
@@ -16,11 +16,14 @@ pub const DEFAULT_PORT: u16 = 47300;
 /// 2：支援剪貼簿（見 crates/clip）
 /// 3：支援 `visibility`（看不到畫面時暫停傳送）
 /// 4：支援 H.264 畫面（客戶端在 `auth` 的 `codecs` 裡說它能解才會用）
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5：只用 H.264（不再有 JPEG）；`codecs` 沒有 h264 的客戶端會被拒絕
+pub const PROTOCOL_VERSION: u32 = 5;
+/// 從這一版開始主機會送 H.264；更舊的主機送的是 JPEG，新版客戶端看不了
+pub const MIN_H264_VERSION: u32 = 4;
 pub const MAX_IN_FLIGHT: u32 = 2;
 
-/// 二進位訊息類型：畫面更新（JPEG 區塊）
-pub const BIN_FRAME: u8 = 1;
+/// 二進位訊息類型：只有游標位置（畫面沒變、或看不到畫面時的心跳）
+pub const BIN_CURSOR: u8 = 1;
 /// 二進位訊息類型：畫面更新（H.264）
 pub const BIN_H264: u8 = 3;
 /// `auth` 的 `codecs` 裡代表 H.264 的名稱
@@ -33,7 +36,7 @@ pub enum ClientMsg {
     /// 驗證密碼（Tailscale 已提供端對端加密）
     Auth {
         password: String,
-        /// 客戶端能解的畫面格式（例如 ["h264"]）；JPEG 一定支援，不用列。舊版主機會忽略這個欄位
+        /// 客戶端能解的畫面格式，一定要有 "h264"（v5 起主機只送 H.264）。v3 以前的主機會忽略這個欄位
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         codecs: Vec<String>,
     },
@@ -116,47 +119,30 @@ pub fn normalize_addr(addr: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: u32,
-    pub y: u32,
-    pub w: u32,
-    pub h: u32,
-}
-
-/// 一個畫面更新：游標位置 + 若干 JPEG 區塊
-#[derive(Debug, Clone, Default)]
-pub struct Frame<'a> {
-    pub cursor_x: i32,
-    pub cursor_y: i32,
-    pub rects: Vec<(Rect, &'a [u8])>,
-}
-
-/// 二進位畫面格式（little-endian）：
+/// 只有游標位置的訊息（11 位元組，little-endian）：
 ///
 /// ```text
-/// u8  type = BIN_FRAME
+/// u8  type = BIN_CURSOR
 /// i32 cursor_x
 /// i32 cursor_y
-/// u16 rect_count
-/// 重複 rect_count 次：
-///   u16 x, u16 y, u16 w, u16 h, u32 jpeg_len, [jpeg_len] jpeg bytes
+/// u16 0          舊版（v4 以前）這裡是 JPEG 區塊數；固定 0，舊版客戶端也看得懂
 /// ```
-pub fn encode_frame(cursor: (i32, i32), rects: &[(Rect, Vec<u8>)]) -> Vec<u8> {
-    let total: usize = rects.iter().map(|(_, d)| d.len() + 12).sum::<usize>() + 11;
-    let mut out = Vec::with_capacity(total);
-    out.push(BIN_FRAME);
+pub fn encode_cursor(cursor: (i32, i32)) -> Vec<u8> {
+    let mut out = Vec::with_capacity(11);
+    out.push(BIN_CURSOR);
     out.extend_from_slice(&cursor.0.to_le_bytes());
     out.extend_from_slice(&cursor.1.to_le_bytes());
-    out.extend_from_slice(&(rects.len() as u16).to_le_bytes());
-    for (r, data) in rects {
-        for v in [r.x, r.y, r.w, r.h] {
-            out.extend_from_slice(&(v as u16).to_le_bytes());
-        }
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(data);
-    }
+    out.extend_from_slice(&0u16.to_le_bytes());
     out
+}
+
+/// 讀出游標位置；後面如果有東西（舊版主機的 JPEG 區塊）就略過
+pub fn parse_cursor(buf: &[u8]) -> Option<(i32, i32)> {
+    let mut p = Reader { buf, pos: 0 };
+    if p.u8()? != BIN_CURSOR {
+        return None;
+    }
+    Some((p.i32()?, p.i32()?))
 }
 
 /// H.264 畫面：
@@ -204,27 +190,6 @@ pub fn parse_h264(buf: &[u8]) -> Option<H264Frame<'_>> {
     Some(H264Frame { cursor_x, cursor_y, w, h, key, data: &buf[p.pos..] })
 }
 
-pub fn parse_frame(buf: &[u8]) -> Option<Frame<'_>> {
-    let mut p = Reader { buf, pos: 0 };
-    if p.u8()? != BIN_FRAME {
-        return None;
-    }
-    let cursor_x = p.i32()?;
-    let cursor_y = p.i32()?;
-    let n = p.u16()? as usize;
-    let mut rects = Vec::with_capacity(n);
-    for _ in 0..n {
-        let x = p.u16()? as u32;
-        let y = p.u16()? as u32;
-        let w = p.u16()? as u32;
-        let h = p.u16()? as u32;
-        let len = p.u32()? as usize;
-        let data = p.bytes(len)?;
-        rects.push((Rect { x, y, w, h }, data));
-    }
-    Some(Frame { cursor_x, cursor_y, rects })
-}
-
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -242,9 +207,6 @@ impl<'a> Reader<'a> {
     fn u16(&mut self) -> Option<u16> {
         Some(u16::from_le_bytes(self.bytes(2)?.try_into().ok()?))
     }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
-    }
     fn i32(&mut self) -> Option<i32> {
         Some(i32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
     }
@@ -255,18 +217,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_roundtrip() {
-        let rects = vec![
-            (Rect { x: 0, y: 64, w: 128, h: 64 }, vec![1, 2, 3]),
-            (Rect { x: 1920, y: 1016, w: 64, h: 64 }, vec![9; 1000]),
-        ];
-        let buf = encode_frame((-5, 700), &rects);
-        let f = parse_frame(&buf).unwrap();
-        assert_eq!((f.cursor_x, f.cursor_y), (-5, 700));
-        assert_eq!(f.rects.len(), 2);
-        assert_eq!(f.rects[1].0, rects[1].0);
-        assert_eq!(f.rects[1].1, &rects[1].1[..]);
-        assert!(parse_frame(&buf[..buf.len() - 1]).is_none());
+    fn cursor_roundtrip() {
+        let buf = encode_cursor((-5, 700));
+        assert_eq!(buf.len(), 11);
+        assert_eq!(parse_cursor(&buf), Some((-5, 700)));
+        assert!(parse_cursor(&buf[..8]).is_none());
+        assert!(parse_h264(&buf).is_none());
+    }
+
+    /// v4 以前的客戶端把這個訊息當成「沒有 JPEG 區塊的畫面」，格式要一模一樣
+    #[test]
+    fn cursor_matches_old_empty_frame() {
+        let mut old = vec![1u8];
+        old.extend_from_slice(&(-5i32).to_le_bytes());
+        old.extend_from_slice(&700i32.to_le_bytes());
+        old.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(encode_cursor((-5, 700)), old);
+        // 舊版主機送來的 JPEG 區塊：只取游標，區塊略過
+        old[9] = 1;
+        old.extend_from_slice(&[0; 12]);
+        assert_eq!(parse_cursor(&old), Some((-5, 700)));
     }
 
     #[test]
@@ -292,12 +262,12 @@ mod tests {
         let buf = encode_h264((-3, 900), 2561, 1440, true, &[0, 0, 0, 1, 0x67]);
         let f = parse_h264(&buf).unwrap();
         assert_eq!(f, H264Frame { cursor_x: -3, cursor_y: 900, w: 2561, h: 1440, key: true, data: &[0, 0, 0, 1, 0x67] });
-        assert!(parse_frame(&buf).is_none(), "JPEG 的解析不能把 H.264 當成 JPEG");
+        assert!(parse_cursor(&buf).is_none(), "不能把 H.264 當成只有游標");
         assert!(parse_h264(&buf[..10]).is_none());
-        assert!(parse_h264(&encode_frame((0, 0), &[])).is_none());
+        assert!(parse_h264(&encode_cursor((0, 0))).is_none());
     }
 
-    /// codecs 是後加的欄位：舊版客戶端不送、舊版主機看不懂都要能用
+    /// codecs 是後加的欄位：舊版客戶端不送（主機要能讀出來再拒絕）、舊版主機看不懂也要能用
     #[test]
     fn auth_codecs_compat() {
         let old: ClientMsg = serde_json::from_str(r#"{"t":"auth","password":"pw"}"#).unwrap();

@@ -45,8 +45,6 @@ pub struct Config {
     pub allow_lan: bool,
     /// 服務模式：有新版時自動更新
     pub auto_update: bool,
-    /// 客戶端支援時用 H.264 傳畫面（比 JPEG 省很多流量）；有顯示卡就用硬體編碼
-    pub h264: bool,
 }
 
 impl Default for Config {
@@ -58,7 +56,6 @@ impl Default for Config {
             fps: 30,
             allow_lan: false,
             auto_update: true,
-            h264: true,
         }
     }
 }

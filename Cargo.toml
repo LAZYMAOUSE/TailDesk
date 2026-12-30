@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/clip", "crates/h264", "crates/proto", "crates/update", "crates/host", "crates/viewer"]
 
 [workspace.package]
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 license = "MIT"
 
@@ -13,6 +13,6 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# 讓 debug 版本的 JPEG 編解碼也夠快，方便開發測試
+# 讓 debug 版本的相依套件也跑得夠快，方便開發測試
 [profile.dev.package."*"]
 opt-level = 3

@@ -8,7 +8,7 @@
  │ TailDesk App│                           │ taildesk-host.exe (Rust) │
  └─────────────┘                           │  ├ GDI 螢幕擷取           │
  ┌─────────────┐                           │  ├ H.264（NVENC 等硬體）  │
- │ Windows     │ ────── ws:// ───────────▶ │  │  或 髒區塊 + JPEG      │
+ │ Windows     │ ────── ws:// ───────────▶ │  │  或 Windows 軟體編碼   │
  │ Viewer(Rust)│                           │  └ SendInput 滑鼠/鍵盤    │
  └─────────────┘                           └──────────────────────────┘
 ```
@@ -26,7 +26,8 @@
 ## 功能
 
 - 只接受 Tailscale 網段（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`）與本機連線，並需密碼
-- H.264：有 NVIDIA / Intel / AMD 顯示卡就用硬體編碼，沒有就用 Windows 內建的軟體編碼。看影片時的流量約是 JPEG 的 1/3；客戶端或主機不支援時自動改用 JPEG（例如超過 4096 寬的「全部螢幕」）
+- 畫面一律用 H.264：有 NVIDIA / Intel / AMD 顯示卡就用硬體編碼，沒有或出錯就用 Windows 內建的軟體編碼。超過編碼器上限的「全部螢幕」（例如兩個 2K 螢幕並排 5120×1440）會先縮成一半再送
+- v0.1.22 起不再使用 JPEG：控制端要 v0.1.21 以上（iPhone 要 iOS 16.4 以上），太舊的控制端會被拒絕並顯示原因
 - 畫面靜止時幾乎不耗頻寬與 CPU；以 ack 做流量控制，網路慢時不會越來越延遲
 - 可即時調整畫質、FPS
 - 斷線自動重連；離開時自動放開所有按住的鍵（不會卡鍵）
@@ -83,7 +84,6 @@ taildesk-host.exe --set-password 我的密碼   # 自訂密碼
 taildesk-host.exe --new-password            # 重新產生隨機密碼
 taildesk-host.exe --quality 60 --fps 30     # 預設畫質（預設 60）/ 每秒張數（預設 30）
 taildesk-host.exe --port 47300
-taildesk-host.exe --h264 false              # 不用 H.264，一律用 JPEG（預設 true）
 ```
 
 設定檔：`%APPDATA%\TailDesk\host.json`
@@ -100,7 +100,7 @@ taildesk-host.exe --h264 false              # 不用 H.264，一律用 JPEG（�
 2. SideStore 會用你的 Apple ID 簽名（免費帳號 7 天需重新整理）
 3. 手機開啟 Tailscale App 並連線
 4. 打開 TailDesk →「＋ 新增主機」→ 位址填 `100.x.y.z` 或 MagicDNS 名稱、填密碼 → 點主機連線
-5. iOS 16.4 以上會用 H.264 收畫面（比較省流量）；更舊的 iOS 自動改用 JPEG
+5. 需要 iOS 16.4 以上（畫面用 H.264，靠 iOS 內建的 WebCodecs 解碼）
 
 ### 2b. Windows 控制 Windows
 
@@ -111,9 +111,8 @@ taildesk-host.exe --h264 false              # 不用 H.264，一律用 JPEG（�
 - 按住滑鼠可以直接從一個視窗拖到另一個視窗，遠端的程式視窗或檔案會跟著移到那個螢幕（兩個視窗都要看得到）
 - 工具列的圖釘：釘住就一直顯示；取消釘選會自動隱藏，滑鼠停在畫面最上緣才顯示
 - 工具列顯示 Ping、目前的接收速度和這次連線累計的流量；延遲偏高會變黃、變紅。主機的 host.log 也會在每次斷線時記下連線時間與傳送量
-- 畫質選單的「H.264（省流量）」：預設開啟，主機也要 v0.1.21 以上才會用；滑鼠移到速度上可以看到目前的畫面格式
+- 主機要 v0.1.21 以上（更舊的主機只會送 JPEG，Viewer 會請你先更新主機）
 - 省流量：Viewer 最小化或 App 切到背景時，主機暫停傳送畫面（只留心跳），回來時立刻重送整張（主機要 v0.1.20 以上；舊版主機照常傳送）。「🔄」在連線卡住時會直接重新連線，10 秒沒有回應也會自動重連
-- 用 JPEG 時，畫面大幅變動（看影片、捲動整頁）持續 1 秒以上會自動把畫質降到 50（不降每秒張數）；恢復成局部變動或靜止 1 秒後換回原本的畫質並重送整張
 - Ctrl+C / Ctrl+V 等快捷鍵會原樣傳到遠端
 - 在本機複製文字或圖片後，切到 Viewer 就能在遠端直接 `Ctrl+V` 貼上（Host 與 Viewer 都要 v0.1.18 以上；目前只有本機 → 遠端）
 - 工具列「輸入剪貼簿文字」：把文字直接打到遠端，給不能貼上的地方用（例如登入畫面）
@@ -162,8 +161,8 @@ cd ios && xcodegen generate && open TailDesk.xcodeproj
 見 [crates/proto/src/lib.rs](crates/proto/src/lib.rs)。
 
 - Client → Host：JSON（`auth`、`ack`、`move`、`button`、`wheel`、`key`、`text`、`config`、`visibility`…），按鍵使用 W3C `KeyboardEvent.code` 名稱
-- Host → Client：JSON（`hello`、`auth_ok`、`size`…）＋ 二進位畫面（游標位置 + 多個 JPEG 區塊）
-- Host → Client 的 H.264 畫面：客戶端在 `auth` 的 `codecs` 寫 `["h264"]` 才會收到；Annex B 格式，關鍵幀帶 SPS / PPS
+- Host → Client：JSON（`hello`、`auth_ok`、`size`…）＋ 二進位訊息：H.264 畫面（游標位置 + 寬高 + Annex B 資料，關鍵幀帶 SPS / PPS），畫面沒變時只送游標位置
+- 客戶端要在 `auth` 的 `codecs` 寫 `["h264"]`，沒寫的會收到 `auth_fail`
 - 主機收到不認得的訊息會忽略，所以新舊版本的主機、Viewer、App 可以互連
 
 ## 目前限制與後續方向

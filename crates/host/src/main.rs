@@ -18,7 +18,6 @@ mod capture;
 mod config;
 mod cursor;
 mod desktop;
-mod encode;
 mod input;
 mod keymap;
 mod server;
@@ -54,7 +53,7 @@ struct Args {
     /// 也允許區域網路（非 Tailscale）連線
     #[arg(long)]
     allow_lan: bool,
-    /// JPEG 畫質 10-95（預設 70）
+    /// 畫質 10-95（預設 60）：越高越清楚，流量也越大
     #[arg(long)]
     quality: Option<u8>,
     /// 最高每秒張數 1-60（預設 30）
@@ -64,10 +63,6 @@ struct Args {
     /// 服務模式是否自動更新（true / false，預設 true）
     #[arg(long, value_name = "true|false")]
     auto_update: Option<bool>,
-
-    /// 客戶端支援時用 H.264 傳畫面（true / false，預設 true）
-    #[arg(long, value_name = "true|false")]
-    h264: Option<bool>,
 
     #[arg(long, hide = true)]
     service: bool,
@@ -198,10 +193,6 @@ fn apply_args(args: &Args) -> anyhow::Result<(config::Config, bool)> {
     }
     if let Some(on) = args.auto_update {
         cfg.auto_update = on;
-        dirty = true;
-    }
-    if let Some(on) = args.h264 {
-        cfg.h264 = on;
         dirty = true;
     }
     if args.allow_lan {

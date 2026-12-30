@@ -1,6 +1,6 @@
 [package]
 name = "taildesk-host"
-description = "TailDesk 被控端：螢幕擷取 + H.264 / JPEG 編碼 + 輸入注入"
+description = "TailDesk 被控端：螢幕擷取 + H.264 編碼 + 輸入注入"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,6 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
-jpeg-encoder = "0.7.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 taildesk-clip = { path = "../clip" }

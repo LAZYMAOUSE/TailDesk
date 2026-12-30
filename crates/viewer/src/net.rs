@@ -1,4 +1,4 @@
-//! 網路執行緒：WebSocket 收發 + JPEG 解碼，結果透過 channel 交給 UI。
+//! 網路執行緒：WebSocket 收發 + H.264 解碼，結果透過 channel 交給 UI。
 //!
 //! 每秒用 WebSocket 的 Ping 量一次來回時間（任何版本的 Host 都會自動回應），並統計收到的資料量。
 //! 連線卡死（例如換網路、睡眠後）時 TCP 可能很久才發現，所以太久沒有回應就主動斷線，讓 UI 重連。
@@ -10,7 +10,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use taildesk_proto::{normalize_addr, parse_frame, parse_h264, ClientMsg, HostMsg, CODEC_H264};
+use taildesk_proto::{normalize_addr, parse_cursor, parse_h264, ClientMsg, HostMsg, CODEC_H264, MIN_H264_VERSION};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -21,8 +21,12 @@ pub enum NetEvent {
     Connected { name: String, w: u32, h: u32, clip: bool },
     Size { w: u32, h: u32 },
     Monitors { count: usize, current: i32 },
-    Frame { cursor: (i32, i32), rects: Vec<([usize; 2], ColorImage)> },
+    /// 游標位置，以及新的整張畫面（只有游標移動時是 None）。
+    /// 畫面可能比 `Size` 小（主機把太大的畫面縮小了），照 `Size` 的大小拉伸顯示
+    Frame { cursor: (i32, i32), picture: Option<ColorImage> },
     AuthFail(String),
+    /// 連不了而且重試也沒用（例如主機太舊、這台電腦不能解 H.264）
+    Fatal(String),
     Disconnected(String),
 }
 
@@ -40,8 +44,6 @@ pub struct Stats {
     last_ping: Option<Duration>,
     /// 最近一秒的接收速度（bit/s）
     pub bps: f64,
-    /// 最近收到的畫面格式
-    pub codec: &'static str,
 }
 
 impl Stats {
@@ -114,7 +116,7 @@ impl Conn {
     }
 }
 
-pub fn spawn(addr: String, password: String, h264: bool, ctx: egui::Context) -> Conn {
+pub fn spawn(addr: String, password: String, ctx: egui::Context) -> Conn {
     let (tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, rx) = std_mpsc::channel();
     let stats = SharedStats::default();
@@ -125,7 +127,7 @@ pub fn spawn(addr: String, password: String, h264: bool, ctx: egui::Context) -> 
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let r = rt.block_on(async {
                 tokio::select! {
-                    r = run(addr, password, h264, ev_tx.clone(), cmd_rx, ctx.clone(), st.clone()) => r,
+                    r = run(addr, password, ev_tx.clone(), cmd_rx, ctx.clone(), st.clone()) => r,
                     _ = watchdog(st.clone()) => Err(anyhow::anyhow!("主機沒有回應")),
                 }
             });
@@ -159,12 +161,19 @@ fn must_wait(m: &ClientMsg, clip_pending: bool, holding: bool) -> bool {
 async fn run(
     addr: String,
     password: String,
-    h264: bool,
     ev: std_mpsc::Sender<NetEvent>,
     mut cmds: mpsc::UnboundedReceiver<Out>,
     ctx: egui::Context,
     stats: SharedStats,
 ) -> anyhow::Result<()> {
+    let mut decoder = match taildesk_h264::Decoder::new() {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("這台電腦無法解 H.264 畫面：{e:#}\nWindows N 版要先安裝「媒體功能套件」。");
+            let _ = ev.send(NetEvent::Fatal(msg));
+            return Ok(());
+        }
+    };
     let host = normalize_addr(&addr);
     let url = format!("ws://{host}/ws");
     let connect = async {
@@ -175,10 +184,7 @@ async fn run(
     let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect).await.map_err(|_| anyhow::anyhow!("連線逾時"))??;
     let (mut sink, mut stream) = ws.split();
     let to_msg = |m: &ClientMsg| Message::text(serde_json::to_string(m).unwrap());
-    // 能解 H.264 才跟主機說；主機不支援（舊版）或這次用不了時照樣送 JPEG
-    let mut decoder = if h264 { new_decoder() } else { None };
-    let codecs = if decoder.is_some() { vec![CODEC_H264.to_string()] } else { Vec::new() };
-    sink.send(to_msg(&ClientMsg::Auth { password, codecs })).await?;
+    sink.send(to_msg(&ClientMsg::Auth { password, codecs: vec![CODEC_H264.to_string()] })).await?;
     let mut name = String::new();
     let mut version = 0;
     // 還沒送完的剪貼簿，以及要等它送完才能送的操作
@@ -241,7 +247,15 @@ async fn run(
                 let Some(msg) = msg else { anyhow::bail!("連線已關閉") };
                 match msg? {
                     Message::Text(t) => match serde_json::from_str::<HostMsg>(t.as_str()) {
-                        Ok(HostMsg::Hello { name: n, version: v }) => (name, version) = (n, v),
+                        Ok(HostMsg::Hello { name: n, version: v }) => {
+                            if v < MIN_H264_VERSION {
+                                // 舊版主機只會送 JPEG
+                                let _ = ev.send(NetEvent::Fatal(format!("{n} 的 TailDesk Host 太舊，請先更新到 v0.1.21 以上。")));
+                                ctx.request_repaint();
+                                return Ok(());
+                            }
+                            (name, version) = (n, v);
+                        }
                         Ok(HostMsg::AuthOk { w, h }) => { let _ = ev.send(NetEvent::Connected { name: name.clone(), w, h, clip: version >= taildesk_clip::MIN_VERSION }); }
                         Ok(HostMsg::AuthFail { msg }) => {
                             let _ = ev.send(NetEvent::AuthFail(msg));
@@ -255,35 +269,24 @@ async fn run(
                         Err(_) => {}
                     },
                     Message::Binary(b) => {
-                        if let Some(f) = parse_frame(&b) {
-                            let mut rects = Vec::with_capacity(f.rects.len());
-                            for (r, data) in f.rects {
-                                match decode_jpeg(data) {
-                                    Ok(img) => rects.push(([r.x as usize, r.y as usize], img)),
-                                    Err(e) => eprintln!("JPEG 解碼失敗：{e}"),
-                                }
-                            }
-                            if !rects.is_empty() {
-                                stats.lock().unwrap().codec = "JPEG";
-                            }
-                            // ack 由 UI 收下畫面後才送（見 poll_net）
-                            let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), rects });
-                        } else if let Some(f) = parse_h264(&b) {
-                            let mut rects = Vec::new();
-                            match decoder.as_mut().map(|d| d.decode(f.data, f.w as usize, f.h as usize)) {
-                                Some(Ok(Some(p))) => {
-                                    rects.push(([0, 0], ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba)));
-                                    stats.lock().unwrap().codec = "H.264";
-                                }
-                                Some(Ok(None)) | None => {}
-                                Some(Err(e)) => {
+                        // ack 由 UI 收下畫面後才送（見 poll_net）
+                        if let Some(f) = parse_h264(&b) {
+                            let mut picture = None;
+                            match decoder.decode(f.data, f.w as usize, f.h as usize) {
+                                Ok(Some(p)) => picture = Some(ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba)),
+                                Ok(None) => {}
+                                Err(e) => {
                                     // 解壞了：重建解碼器，請主機重送關鍵幀
                                     eprintln!("H.264 解碼失敗：{e:#}");
-                                    decoder = new_decoder();
+                                    if let Ok(d) = taildesk_h264::Decoder::new() {
+                                        decoder = d;
+                                    }
                                     sink.send(to_msg(&ClientMsg::Refresh)).await?;
                                 }
                             }
-                            let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), rects });
+                            let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), picture });
+                        } else if let Some(cursor) = parse_cursor(&b) {
+                            let _ = ev.send(NetEvent::Frame { cursor, picture: None });
                         } else {
                             sink.send(to_msg(&ClientMsg::Ack)).await?;
                         }
@@ -299,25 +302,6 @@ async fn run(
             }
         }
     }
-}
-
-fn new_decoder() -> Option<taildesk_h264::Decoder> {
-    taildesk_h264::Decoder::new().inspect_err(|e| eprintln!("H.264 無法使用，改用 JPEG：{e:#}")).ok()
-}
-
-fn decode_jpeg(data: &[u8]) -> anyhow::Result<ColorImage> {
-    let mut dec = jpeg_decoder::Decoder::new(data);
-    let pixels = dec.decode()?;
-    let info = dec.info().ok_or_else(|| anyhow::anyhow!("缺少影像資訊"))?;
-    let size = [info.width as usize, info.height as usize];
-    Ok(match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => ColorImage::from_rgb(size, &pixels),
-        jpeg_decoder::PixelFormat::L8 => {
-            let rgb: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v]).collect();
-            ColorImage::from_rgb(size, &rgb)
-        }
-        other => anyhow::bail!("不支援的像素格式 {other:?}"),
-    })
 }
 
 /// 測試用：已經安靜了 `t` 的連線

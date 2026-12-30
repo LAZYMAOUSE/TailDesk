@@ -73,6 +73,50 @@ pub fn bgra_to_nv12(src: &[u8], stride: usize, sw: usize, sh: usize, dst: &mut [
     });
 }
 
+/// 把 BGRA（每列 `stride` 位元組，寬高 `w`×`h`）縮成 1/`k`：每 `k`×`k` 個像素取平均，
+/// 回傳緊密排列的 BGRA 與新的寬高（無條件捨去，最少 1）
+pub fn downscale(src: &[u8], stride: usize, w: usize, h: usize, k: usize) -> (Vec<u8>, usize, usize) {
+    assert!(k >= 1 && w > 0 && h > 0 && src.len() >= stride * (h - 1) + w * 4);
+    let (ow, oh) = ((w / k).max(1), (h / k).max(1));
+    let mut out = vec![0u8; ow * oh * 4];
+    let n = threads_for(w * h).min(oh);
+    let rows_per = oh.div_ceil(n);
+    std::thread::scope(|scope| {
+        for (t, part) in out.chunks_mut(rows_per * ow * 4).enumerate() {
+            let mut job = move || {
+                let mut sum = vec![0u32; ow * 4];
+                for (i, line) in part.chunks_mut(ow * 4).enumerate() {
+                    let y0 = (t * rows_per + i) * k;
+                    let rows = k.min(h - y0);
+                    sum.fill(0);
+                    for y in y0..y0 + rows {
+                        let r = &src[y * stride..];
+                        for (ox, s) in sum.chunks_mut(4).enumerate() {
+                            for x in ox * k..(ox * k + k).min(w) {
+                                for c in 0..4 {
+                                    s[c] += r[x * 4 + c] as u32;
+                                }
+                            }
+                        }
+                    }
+                    for (ox, (o, s)) in line.chunks_mut(4).zip(sum.chunks(4)).enumerate() {
+                        let count = (rows * (k.min(w - ox * k))) as u32;
+                        for c in 0..4 {
+                            o[c] = ((s[c] + count / 2) / count) as u8;
+                        }
+                    }
+                }
+            };
+            if n == 1 {
+                job();
+            } else {
+                scope.spawn(job);
+            }
+        }
+    });
+    (out, ow, oh)
+}
+
 /// 把 NV12（Y 每列 `pitch` 位元組，UV 從 `uv_offset` 開始）轉成 RGBA，只取左上 `w`×`h`
 pub fn nv12_to_rgba(src: &[u8], pitch: usize, uv_offset: usize, w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 4];
@@ -145,6 +189,32 @@ mod tests {
                 assert_eq!(p[3], 255);
             }
         }
+    }
+
+    #[test]
+    fn downscale_averages_blocks() {
+        // 5×3，stride 比寬度長；縮成 1/2 → 2×1，每格是左上 2×2 的平均
+        let stride = 24;
+        let mut src = vec![0u8; stride * 3];
+        for y in 0..3 {
+            for x in 0..5 {
+                let v = (y * 5 + x) as u8 * 10;
+                src[y * stride + x * 4..y * stride + x * 4 + 4].copy_from_slice(&[v, 255 - v, 7, 255]);
+            }
+        }
+        let (out, w, h) = downscale(&src, stride, 5, 3, 2);
+        assert_eq!((w, h), (2, 1));
+        // (0,10,50,60) 平均 30；(20,30,70,80) 平均 50
+        assert_eq!(out, vec![30, 225, 7, 255, 50, 205, 7, 255]);
+        let (same, w, h) = downscale(&src, stride, 5, 3, 1);
+        assert_eq!((w, h), (5, 3));
+        assert_eq!(&same[..20], &src[..20]);
+        // 大圖分執行緒算，結果要和單執行緒一樣
+        let (bw, bh) = (1280usize, 720usize);
+        let big: Vec<u8> = (0..bw * bh * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let (all, ..) = downscale(&big, bw * 4, bw, bh, 3);
+        let (top, ..) = downscale(&big[..bw * 4 * 30], bw * 4, bw, 30, 3);
+        assert_eq!(&all[..top.len()], &top[..]);
     }
 
     #[test]

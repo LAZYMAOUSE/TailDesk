@@ -1,13 +1,13 @@
 //! 一個已連線客戶端的工作階段：驗證 → 擷取執行緒 + 輸入處理。
 
-use crate::{capture, desktop::{self, DesktopSync}, encode, input::Injector, server::Shared, tlog};
+use crate::{capture, desktop::{self, DesktopSync}, input::Injector, server::Shared, tlog};
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MonitorInfo, Rect, CODEC_H264, MAX_IN_FLIGHT, PROTOCOL_VERSION};
+use taildesk_proto::{encode_cursor, ClientMsg, HostMsg, MonitorInfo, CODEC_H264, MAX_IN_FLIGHT, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -19,65 +19,11 @@ enum CapCmd {
     Visibility { hidden: bool },
 }
 
-/// 看不到畫面時多久送一次心跳（空的畫面），讓控制端知道連線還在
+/// 看不到畫面時多久送一次心跳（只有游標位置），讓控制端知道連線還在
 const HEARTBEAT: Duration = Duration::from_secs(3);
 
-/// 自動降畫質：連續整張重傳這麼久就降，局部變動或靜止這麼久就恢復
-const AUTO_QUALITY_AFTER: Duration = Duration::from_secs(1);
-/// 自動降畫質時的上限
-const AUTO_QUALITY_MAX: u8 = 50;
-
-/// 一個影格屬於哪種變動
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
-    /// 變動太大，整張重傳（看影片、捲動整頁）
-    Full,
-    /// 局部變動
-    Partial,
-    /// 沒有變動
-    Idle,
-    /// 主動要求的整張重送（剛連上、重新整理、切換螢幕）；不算變動
-    Forced,
-}
-
-/// 整張重傳持續一段時間就暫時降畫質（不降 FPS），恢復後換回設定值並重送整張
-#[derive(Debug, Default)]
-struct AutoQuality {
-    full_since: Option<Instant>,
-    calm_since: Option<Instant>,
-    lowered: bool,
-}
-
-impl AutoQuality {
-    /// 回傳 true 代表剛恢復成設定的畫質，要重送整張（不然模糊的畫面會留著）
-    fn update(&mut self, now: Instant, change: Change) -> bool {
-        match change {
-            Change::Forced => {}
-            Change::Full => {
-                self.calm_since = None;
-                let since = *self.full_since.get_or_insert(now);
-                if now.duration_since(since) >= AUTO_QUALITY_AFTER {
-                    self.lowered = true;
-                }
-            }
-            Change::Partial | Change::Idle => {
-                self.full_since = None;
-                if self.lowered {
-                    let since = *self.calm_since.get_or_insert(now);
-                    if now.duration_since(since) >= AUTO_QUALITY_AFTER {
-                        *self = Self::default();
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn quality(&self, setting: u8) -> u8 {
-        if self.lowered { setting.min(AUTO_QUALITY_MAX) } else { setting }
-    }
-}
+/// 舊版控制端（不支援 H.264）連進來時的說明
+const NEED_H264: &str = "這個控制端太舊或不支援 H.264 畫面，請更新 TailDesk（iPhone 需要 iOS 16.4 以上）";
 
 /// 解析客戶端的文字訊息；不認得（例如更新版客戶端的新訊息）就回傳 None，由呼叫端略過
 fn parse_client(text: &str) -> Option<ClientMsg> {
@@ -123,6 +69,10 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
         anyhow::bail!("密碼錯誤（第 {n} 次）");
     }
     shared.record_auth(true);
+    if !codecs.iter().any(|c| c == CODEC_H264) {
+        sink.send(json(&HostMsg::AuthFail { msg: NEED_H264.into() })).await.ok();
+        anyhow::bail!("控制端不支援 H.264，拒絕連線");
+    }
     // 預設顯示主螢幕；sel = 螢幕索引（-1 = 全部），area = 目前對應的虛擬桌面範圍
     let sel = Arc::new(AtomicI32::new(capture::primary_index()));
     let first_area = capture::select_rect(sel.load(Ordering::SeqCst));
@@ -138,12 +88,11 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(4);
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<CapCmd>();
     let (q, f) = (shared.cfg.quality, shared.cfg.fps);
-    let h264 = shared.cfg.h264 && codecs.iter().any(|c| c == CODEC_H264);
     let cap_out = out_tx.clone();
     let (cap_sel, cap_area) = (sel.clone(), area.clone());
     let cap_thread = std::thread::Builder::new()
         .name("capture".into())
-        .spawn(move || capture_loop(cap_out, cmd_rx, q, f, h264, cap_sel, cap_area))?;
+        .spawn(move || capture_loop(cap_out, cmd_rx, q, f, cap_sel, cap_area))?;
     let ctl_out = out_tx;
 
     let counter = sent.clone();
@@ -251,13 +200,12 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     result
 }
 
-/// 擷取迴圈（獨立執行緒）：擷取 → 比對 → 編碼 → 送出；以 ack credit 做流量控制
+/// 擷取迴圈（獨立執行緒）：擷取 → 比對 → H.264 編碼 → 送出；以 ack credit 做流量控制
 fn capture_loop(
     out: mpsc::Sender<Message>,
     cmds: std_mpsc::Receiver<CapCmd>,
     mut quality: u8,
     mut fps: u8,
-    h264: bool,
     sel: Arc<AtomicI32>,
     area: Arc<Mutex<MonitorInfo>>,
 ) {
@@ -269,14 +217,14 @@ fn capture_loop(
     let mut last_cursor = (i32::MIN, i32::MIN);
     let mut last_change = Instant::now();
     let mut waiting_since: Option<Instant> = None;
-    let mut scratch = Vec::new();
     let mut fail_logged = false;
+    // 編碼失敗時：已經告訴客戶端了沒（一連串失敗只說一次）
+    let mut told_encode_error = false;
     let mut cur_id: i64 = -1;
     let mut sent_shapes = std::collections::HashSet::<i64>::new();
     let mut hidden = false;
     let mut last_beat = Instant::now();
-    let mut auto = AutoQuality::default();
-    let mut video = crate::video::Video::new(h264);
+    let mut video = crate::video::Video::new();
 
     'outer: loop {
         let tick = Instant::now();
@@ -326,10 +274,10 @@ fn capture_loop(
         }
         waiting_since = None;
 
-        // 控制端看不到畫面：不擷取也不送畫面，只定時送空的畫面當心跳
+        // 控制端看不到畫面：不擷取也不送畫面，只定時送游標位置當心跳
         if hidden {
             if last_beat.elapsed() >= HEARTBEAT {
-                if out.blocking_send(Message::binary(encode_frame(last_cursor, &[]))).is_err() {
+                if out.blocking_send(Message::binary(encode_cursor(last_cursor))).is_err() {
                     break;
                 }
                 credits -= 1;
@@ -397,25 +345,13 @@ fn capture_loop(
         }
 
         let forced = prev.is_empty();
-        let mut rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
-        let use_video = video.active(w, h);
+        let changed = forced || prev != cap.buf;
         let (gx, gy) = capture::cursor_pos();
         let cursor = (gx - rect.x, gy - rect.y);
 
-        let change = match rects.as_slice() {
-            _ if forced => Change::Forced,
-            [] => Change::Idle,
-            [r] if r.w == w && r.h == h => Change::Full,
-            _ => Change::Partial,
-        };
-        // 自動降畫質只用在 JPEG；H.264 由編碼器自己控制位元率
-        if !use_video && auto.update(Instant::now(), change) {
-            prev.clear(); // 換回設定的畫質，下一張整張重送
-        }
-
-        if rects.is_empty() && cursor == last_cursor {
+        if !changed && cursor == last_cursor {
             // 硬體編碼器晚到的輸出
-            if let Some(frame) = use_video.then(|| video.poll((w, h), cursor)).flatten() {
+            if let Some(frame) = video.poll((w, h), cursor) {
                 if out.blocking_send(Message::binary(frame)).is_err() {
                     break;
                 }
@@ -428,36 +364,42 @@ fn capture_loop(
             sleep_until(tick + interval);
             continue;
         }
-        if !rects.is_empty() {
-            last_change = Instant::now();
-        }
 
-        let mut frame = None;
-        if use_video && !rects.is_empty() {
-            frame = video.encode(&cap.buf, (w, h), fps, quality, forced, cursor);
-            if frame.is_none() {
-                // H.264 失敗：改送整張 JPEG，客戶端上一張 H.264 畫面可能不完整
-                rects = vec![Rect { x: 0, y: 0, w, h }];
-            }
-        }
-        let frame = frame.unwrap_or_else(|| {
-            let mut encoded = Vec::with_capacity(rects.len());
-            for r in rects {
-                match encode::encode_rect(&cap.buf, w as usize, r, auto.quality(quality), &mut scratch) {
-                    Ok(d) => encoded.push((r, d)),
-                    Err(e) => tlog!("JPEG 編碼失敗：{e}"),
+        let frame = if changed {
+            last_change = Instant::now();
+            match video.encode(&cap.buf, (w, h), fps, quality, forced, cursor) {
+                Ok(f) => {
+                    told_encode_error = false;
+                    f
+                }
+                Err(e) => {
+                    // 下次重建編碼器、整張重送；一連串失敗只記一次、只告訴客戶端一次
+                    prev.clear();
+                    if !told_encode_error {
+                        told_encode_error = true;
+                        tlog!("H.264 編碼失敗：{e:#}");
+                        let msg = HostMsg::Error { msg: format!("主機無法編碼畫面：{e:#}") };
+                        if out.blocking_send(json(&msg)).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
                 }
             }
-            encode_frame(cursor, &encoded)
-        });
+        } else {
+            encode_cursor(cursor)
+        };
         if out.blocking_send(Message::binary(frame)).is_err() {
             break;
         }
         credits -= 1;
         last_beat = Instant::now();
         last_cursor = cursor;
-        // 交換緩衝區：下一次擷取直接寫進舊的 prev，省一次複製
-        std::mem::swap(&mut prev, &mut cap.buf);
+        if changed {
+            // 交換緩衝區：下一次擷取直接寫進舊的 prev，省一次複製
+            std::mem::swap(&mut prev, &mut cap.buf);
+        }
 
         sleep_until(tick + frame_interval(fps));
     }
@@ -484,63 +426,6 @@ fn sleep_until(t: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn at(t0: Instant, ms: u64) -> Instant {
-        t0 + Duration::from_millis(ms)
-    }
-
-    #[test]
-    fn auto_quality_lowers_after_one_second_of_full_frames() {
-        let t0 = Instant::now();
-        let mut a = AutoQuality::default();
-        // 30fps 連續整張重傳：滿 1 秒才降
-        for ms in (0..1000).step_by(33) {
-            assert!(!a.update(at(t0, ms), Change::Full));
-            assert_eq!(a.quality(60), 60, "{ms} ms 還不該降");
-        }
-        a.update(at(t0, 1000), Change::Full);
-        assert_eq!(a.quality(60), 50);
-        assert_eq!(a.quality(40), 40, "設定本來就比較低時不變");
-        assert_eq!(a.quality(95), 50);
-    }
-
-    #[test]
-    fn auto_quality_needs_continuous_full_frames() {
-        let t0 = Instant::now();
-        let mut a = AutoQuality::default();
-        a.update(at(t0, 0), Change::Full);
-        a.update(at(t0, 600), Change::Partial); // 中斷就重新計時
-        a.update(at(t0, 700), Change::Full);
-        a.update(at(t0, 1500), Change::Full);
-        assert_eq!(a.quality(60), 60);
-        a.update(at(t0, 1700), Change::Full);
-        assert_eq!(a.quality(60), 50);
-    }
-
-    #[test]
-    fn auto_quality_restores_after_one_calm_second() {
-        let t0 = Instant::now();
-        let mut a = AutoQuality::default();
-        a.update(at(t0, 0), Change::Full);
-        a.update(at(t0, 1000), Change::Full);
-        assert_eq!(a.quality(60), 50);
-        // 局部變動或靜止不到 1 秒：維持
-        assert!(!a.update(at(t0, 1100), Change::Partial));
-        assert!(!a.update(at(t0, 1500), Change::Idle));
-        assert_eq!(a.quality(60), 50);
-        // 又整張重傳：重新計算
-        assert!(!a.update(at(t0, 1600), Change::Full));
-        assert!(!a.update(at(t0, 1700), Change::Idle));
-        assert!(!a.update(at(t0, 2600), Change::Partial));
-        // 滿 1 秒：恢復並要求重送整張
-        assert!(a.update(at(t0, 2700), Change::Idle));
-        assert_eq!(a.quality(60), 60);
-        // 恢復時的整張重送不算變動，不會又被降下去
-        for ms in (2700..5000).step_by(33) {
-            assert!(!a.update(at(t0, ms), Change::Forced));
-        }
-        assert_eq!(a.quality(60), 60);
-    }
 
     #[test]
     fn ignores_unknown_client_messages() {

@@ -7,18 +7,25 @@
 //!   iOS 的 WebCodecs 和 Windows 解碼器都可以直接吃。
 //! - 色彩：BT.709、16–235（電視範圍），編碼和解碼兩邊一致。
 //!
-//! 任何一步失敗都回傳錯誤，呼叫端改用 JPEG。
+//! 任何一步失敗都回傳錯誤；主機會改用軟體編碼器重試。
 
 mod color;
-pub use color::{bgra_to_nv12, nv12_to_rgba};
+pub use color::{bgra_to_nv12, downscale, nv12_to_rgba};
 
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
 pub use mf::{Decoder, Encoder};
 
-/// 編碼器能處理的最大寬高；超過就用 JPEG（例如多個螢幕合在一起的「全部螢幕」）
+/// 編碼器能處理的最大寬高；超過就先縮小（例如多個螢幕合在一起的「全部螢幕」）
 pub const MAX_SIDE: u32 = 4096;
+/// 最多幾個像素（H.264 level 5.1 的上限，4096×2304）
+pub const MAX_PIXELS: u64 = 4096 * 2304;
+
+/// 畫面要縮成幾分之一才編得了（1 = 不用縮）
+pub fn scale_factor(w: u32, h: u32) -> u32 {
+    (1..).find(|k| w / k <= MAX_SIDE && h / k <= MAX_SIDE && (w / k) as u64 * (h / k) as u64 <= MAX_PIXELS).unwrap()
+}
 
 /// 依畫質設定（10–95）算出平均位元率：畫質 60、2560×1440、30fps 約 8 Mbps
 pub fn bitrate(w: u32, h: u32, fps: u32, quality: u8) -> u32 {
@@ -89,5 +96,16 @@ mod tests {
         assert!((7_000_000..9_000_000).contains(&b), "{b}");
         assert!(bitrate(2560, 1440, 30, 30) < b);
         assert_eq!(bitrate(16, 16, 1, 10), 500_000);
+    }
+
+    #[test]
+    fn big_screens_are_scaled_down() {
+        assert_eq!(scale_factor(2560, 1440), 1);
+        assert_eq!(scale_factor(3840, 2160), 1);
+        assert_eq!(scale_factor(4096, 2304), 1);
+        assert_eq!(scale_factor(5120, 1440), 2, "兩個 2K 螢幕並排");
+        assert_eq!(scale_factor(7680, 2160), 2, "兩個 4K 螢幕並排");
+        assert_eq!(scale_factor(4000, 2400), 2, "寬高都沒超過，但像素太多");
+        assert_eq!(scale_factor(11520, 2160), 3);
     }
 }

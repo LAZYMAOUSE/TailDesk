@@ -86,11 +86,13 @@ function connect(target) {
   ws.binaryType = 'arraybuffer';
   S.ws = ws;
   ws.onopen = async () => {
-    // 能解 H.264（iOS 16.4 以上）就跟主機說；舊版主機會忽略，照樣送 JPEG
-    const auth = { t: 'auth', password: target.pw };
-    if (await canH264()) auth.codecs = ['h264'];
+    // 畫面只有 H.264：解不了（iOS 16.4 以前）就不用連了
+    if (!(await canH264())) {
+      refuse(ws, '這台裝置無法顯示 H.264 畫面，需要 iOS 16.4 以上');
+      return;
+    }
     resetH264();
-    if (ws.readyState === 1) ws.send(JSON.stringify(auth));
+    if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'auth', password: target.pw, codecs: ['h264'] }));
   };
   ws.onmessage = (ev) => {
     S.lastMsg = performance.now();
@@ -116,6 +118,15 @@ function connect(target) {
   };
 }
 
+// 連不了而且重試也沒用：關掉連線、回到登入畫面顯示原因
+function refuse(ws, msg) {
+  S.manualClose = true;
+  S.everAuthed = false;
+  try { ws.close(); } catch (_) {}
+  showUI(false);
+  loginError(msg);
+}
+
 function send(obj) {
   if (S.ws && S.ws.readyState === 1 && S.authed) S.ws.send(JSON.stringify(obj));
 }
@@ -138,6 +149,8 @@ function disconnect() {
 function onHostMsg(m) {
   switch (m.t) {
     case 'hello':
+      // v0.1.21 以前的主機只會送 JPEG
+      if (!(m.version >= 4)) refuse(S.ws, '主機的 TailDesk Host 太舊，請先更新到 v0.1.21 以上');
       break;
     case 'auth_ok':
       S.authed = true;
@@ -206,27 +219,9 @@ let renderChain = Promise.resolve();
 
 function onFrame(buf) {
   renderChain = renderChain
-    .then(() => (new Uint8Array(buf, 0, 1)[0] === 3 ? drawH264(buf) : drawFrame(buf)))
+    .then(() => (new Uint8Array(buf, 0, 1)[0] === 3 ? drawH264(buf) : onCursorOnly(buf)))
     .catch((e) => console.error('frame', e))
     .then(() => send({ t: 'ack' }));
-}
-
-function decodeJpeg(bytes) {
-  const blob = new Blob([bytes], { type: 'image/jpeg' });
-  if (window.createImageBitmap) {
-    return createImageBitmap(blob).catch(() => decodeViaImg(blob));
-  }
-  return decodeViaImg(blob);
-}
-
-function decodeViaImg(blob) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-    img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
-    img.src = url;
-  });
 }
 
 // ───────────────────────── H.264（WebCodecs） ─────────────────────────
@@ -247,7 +242,8 @@ function canH264() {
 }
 canH264();
 
-const H = { dec: null, codec: '', ts: 0, waiting: [], asked: 0 };
+// sizes：送去解碼、還沒畫出來的每張畫面的實際大小（編碼時補成偶數的部分要裁掉）
+const H = { dec: null, codec: '', ts: 0, waiting: [], sizes: [], asked: 0 };
 
 // 請主機重送關鍵幀（半秒內只要一次）
 function askKeyFrame() {
@@ -260,6 +256,7 @@ function resetH264() {
   if (H.dec) { try { H.dec.close(); } catch (_) {} }
   H.dec = null;
   H.codec = '';
+  H.sizes = [];
   for (const done of H.waiting.splice(0)) done();
 }
 
@@ -277,8 +274,10 @@ function avcCodec(data) {
 function newDecoder(codec) {
   const dec = new VideoDecoder({
     output: (frame) => {
-      // 編碼時寬高補成偶數，多出來的部分超出畫布會自動被裁掉
-      ctx.drawImage(frame, 0, 0);
+      // 只取實際大小（編碼時補成偶數的部分不要），拉伸到整個畫布：
+      // 主機把太大的畫面（例如並排的多個螢幕）縮小過時，畫面會比畫布小
+      const [w, h] = H.sizes.shift() || [frame.displayWidth, frame.displayHeight];
+      ctx.drawImage(frame, 0, 0, w, h, 0, 0, canvas.width, canvas.height);
       frame.close();
       const done = H.waiting.shift();
       if (done) done();
@@ -297,6 +296,8 @@ function drawH264(buf) {
   const dv = new DataView(buf);
   const cx = dv.getInt32(1, true);
   const cy = dv.getInt32(5, true);
+  const fw = dv.getUint16(9, true);
+  const fh = dv.getUint16(11, true);
   const key = (dv.getUint8(13) & 1) === 1;
   const data = new Uint8Array(buf, 14);
   if (performance.now() > S.localCursorUntil) {
@@ -322,13 +323,15 @@ function drawH264(buf) {
     askKeyFrame(); // 還沒有關鍵幀可以開始解
     return;
   }
-  // 等這張畫完才回 ack（和 JPEG 一樣），最多等 1 秒免得卡住
+  // 等這張畫完才回 ack，最多等 1 秒免得卡住
   return new Promise((resolve) => {
     let finished = false;
     const done = () => { if (!finished) { finished = true; resolve(); } };
     H.waiting.push(done);
     setTimeout(done, 1000);
     try {
+      H.sizes.push([fw, fh]);
+      if (H.sizes.length > 8) H.sizes.shift(); // 解碼器丟掉某張時不要越積越多
       H.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: H.ts++ * 33333, data }));
     } catch (e) {
       console.error('h264 decode', e);
@@ -338,31 +341,13 @@ function drawH264(buf) {
   });
 }
 
-async function drawFrame(buf) {
+// 畫面沒變，只有游標位置（看不到畫面時也用它當心跳）
+function onCursorOnly(buf) {
   const dv = new DataView(buf);
-  if (dv.getUint8(0) !== 1) return;
-  const cx = dv.getInt32(1, true);
-  const cy = dv.getInt32(5, true);
-  const n = dv.getUint16(9, true);
-  let p = 11;
-  const jobs = [];
-  for (let i = 0; i < n; i++) {
-    const x = dv.getUint16(p, true);
-    const y = dv.getUint16(p + 2, true);
-    const len = dv.getUint32(p + 8, true);
-    p += 12;
-    const bytes = new Uint8Array(buf, p, len);
-    p += len;
-    jobs.push(decodeJpeg(bytes).then((img) => ({ x, y, img })));
-  }
-  const imgs = await Promise.all(jobs);
-  for (const { x, y, img } of imgs) {
-    ctx.drawImage(img, x, y);
-    if (img.close) img.close();
-  }
+  if (buf.byteLength < 9 || dv.getUint8(0) !== 1) return;
   if (performance.now() > S.localCursorUntil) {
-    S.cx = cx;
-    S.cy = cy;
+    S.cx = dv.getInt32(1, true);
+    S.cy = dv.getInt32(5, true);
     drawCursor();
   }
 }
