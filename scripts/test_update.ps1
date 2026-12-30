@@ -43,7 +43,7 @@ try {
     # 2. 有人連線時不更換
     $ws = [Net.WebSockets.ClientWebSocket]::new(); $none = [Threading.CancellationToken]::None
     $ws.ConnectAsync('ws://127.0.0.1:47300/ws', $none).Wait()
-    $msg = [Text.Encoding]::UTF8.GetBytes('{"t":"auth","password":"ci-test-only"}')
+    $msg = [Text.Encoding]::UTF8.GetBytes('{"t":"auth","password":"ci-test-only","codecs":["h264"]}')
     $ws.SendAsync([ArraySegment[byte]]::new($msg), 'Text', $true, $none).Wait()
     Wait-Until '測試連線已建立' 10 { Log-Has '已連線（目前 1 個連線）' }
     Publish '99.0.0' "$t\v99.exe"
