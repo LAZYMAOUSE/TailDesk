@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MonitorInfo, MAX_IN_FLIGHT, PROTOCOL_VERSION};
+use taildesk_proto::{encode_frame, ClientMsg, HostMsg, MonitorInfo, Rect, CODEC_H264, MAX_IN_FLIGHT, PROTOCOL_VERSION};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -105,9 +105,9 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
 
     // ── 驗證 ──
     let first = tokio::time::timeout(Duration::from_secs(20), stream.next()).await;
-    let password = match first {
+    let (password, codecs) = match first {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
-            Ok(ClientMsg::Auth { password }) => password,
+            Ok(ClientMsg::Auth { password, codecs }) => (password, codecs),
             _ => anyhow::bail!("第一個訊息必須是 auth"),
         },
         _ => anyhow::bail!("等待驗證逾時"),
@@ -138,11 +138,12 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(4);
     let (cmd_tx, cmd_rx) = std_mpsc::channel::<CapCmd>();
     let (q, f) = (shared.cfg.quality, shared.cfg.fps);
+    let h264 = shared.cfg.h264 && codecs.iter().any(|c| c == CODEC_H264);
     let cap_out = out_tx.clone();
     let (cap_sel, cap_area) = (sel.clone(), area.clone());
     let cap_thread = std::thread::Builder::new()
         .name("capture".into())
-        .spawn(move || capture_loop(cap_out, cmd_rx, q, f, cap_sel, cap_area))?;
+        .spawn(move || capture_loop(cap_out, cmd_rx, q, f, h264, cap_sel, cap_area))?;
     let ctl_out = out_tx;
 
     let counter = sent.clone();
@@ -256,6 +257,7 @@ fn capture_loop(
     cmds: std_mpsc::Receiver<CapCmd>,
     mut quality: u8,
     mut fps: u8,
+    h264: bool,
     sel: Arc<AtomicI32>,
     area: Arc<Mutex<MonitorInfo>>,
 ) {
@@ -274,6 +276,7 @@ fn capture_loop(
     let mut hidden = false;
     let mut last_beat = Instant::now();
     let mut auto = AutoQuality::default();
+    let mut video = crate::video::Video::new(h264);
 
     'outer: loop {
         let tick = Instant::now();
@@ -394,7 +397,8 @@ fn capture_loop(
         }
 
         let forced = prev.is_empty();
-        let rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
+        let mut rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
+        let use_video = video.active(w, h);
         let (gx, gy) = capture::cursor_pos();
         let cursor = (gx - rect.x, gy - rect.y);
 
@@ -404,11 +408,20 @@ fn capture_loop(
             [r] if r.w == w && r.h == h => Change::Full,
             _ => Change::Partial,
         };
-        if auto.update(Instant::now(), change) {
+        // 自動降畫質只用在 JPEG；H.264 由編碼器自己控制位元率
+        if !use_video && auto.update(Instant::now(), change) {
             prev.clear(); // 換回設定的畫質，下一張整張重送
         }
 
         if rects.is_empty() && cursor == last_cursor {
+            // 硬體編碼器晚到的輸出
+            if let Some(frame) = use_video.then(|| video.poll((w, h), cursor)).flatten() {
+                if out.blocking_send(Message::binary(frame)).is_err() {
+                    break;
+                }
+                credits -= 1;
+                last_beat = Instant::now();
+            }
             // 畫面靜止超過 1 秒就降到約 10fps 檢查，省 CPU
             let idle = last_change.elapsed() > Duration::from_secs(1);
             let interval = if idle { Duration::from_millis(100) } else { frame_interval(fps) };
@@ -419,14 +432,24 @@ fn capture_loop(
             last_change = Instant::now();
         }
 
-        let mut encoded = Vec::with_capacity(rects.len());
-        for r in rects {
-            match encode::encode_rect(&cap.buf, w as usize, r, auto.quality(quality), &mut scratch) {
-                Ok(d) => encoded.push((r, d)),
-                Err(e) => tlog!("JPEG 編碼失敗：{e}"),
+        let mut frame = None;
+        if use_video && !rects.is_empty() {
+            frame = video.encode(&cap.buf, (w, h), fps, quality, forced, cursor);
+            if frame.is_none() {
+                // H.264 失敗：改送整張 JPEG，客戶端上一張 H.264 畫面可能不完整
+                rects = vec![Rect { x: 0, y: 0, w, h }];
             }
         }
-        let frame = encode_frame(cursor, &encoded);
+        let frame = frame.unwrap_or_else(|| {
+            let mut encoded = Vec::with_capacity(rects.len());
+            for r in rects {
+                match encode::encode_rect(&cap.buf, w as usize, r, auto.quality(quality), &mut scratch) {
+                    Ok(d) => encoded.push((r, d)),
+                    Err(e) => tlog!("JPEG 編碼失敗：{e}"),
+                }
+            }
+            encode_frame(cursor, &encoded)
+        });
         if out.blocking_send(Message::binary(frame)).is_err() {
             break;
         }

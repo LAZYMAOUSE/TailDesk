@@ -37,11 +37,13 @@ struct ViewerConfig {
     auto_update: bool,
     /// 釘選工具列；沒釘選時自動隱藏，滑鼠移到畫面最上緣才顯示
     pin_bar: bool,
+    /// 主機支援時用 H.264 收畫面（比 JPEG 省很多流量）
+    h264: bool,
 }
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { hosts: Vec::new(), quality: 60, fps: 30, auto_update: true, pin_bar: true }
+        Self { hosts: Vec::new(), quality: 60, fps: 30, auto_update: true, pin_bar: true, h264: true }
     }
 }
 
@@ -126,12 +128,15 @@ struct Session {
     stale: bool,
     /// 按了重新整理：什麼時候按的、整張畫面到了沒
     refreshing: Option<(Instant, bool)>,
+    /// 這條連線要不要用 H.264
+    h264: bool,
 }
 
 impl Session {
-    fn new(host: HostEntry, ctx: &egui::Context) -> Self {
-        let conn = net::spawn(host.addr.clone(), host.password.clone(), ctx.clone());
+    fn new(host: HostEntry, h264: bool, ctx: &egui::Context) -> Self {
+        let conn = net::spawn(host.addr.clone(), host.password.clone(), h264, ctx.clone());
         Self {
+            h264,
             host,
             conn,
             remote_name: String::new(),
@@ -179,7 +184,7 @@ impl Session {
         self.status = "重新連線中…".into();
         self.prior_bytes += self.conn.stats.lock().unwrap().bytes();
         self.told_hidden = None;
-        self.conn = net::spawn(self.host.addr.clone(), self.host.password.clone(), ctx.clone());
+        self.conn = net::spawn(self.host.addr.clone(), self.host.password.clone(), self.h264, ctx.clone());
     }
 
     /// 重新整理：連線正常就請主機重送整張畫面；已經卡住的話送了也到不了，直接重新連線
@@ -335,7 +340,7 @@ impl App {
             if let (Some(h), Some(screen)) = (hwnd, r.place) {
                 extra::place(h, screen);
             }
-            let mut s = Session::new(r.host, &cc.egui_ctx);
+            let mut s = Session::new(r.host, cfg.h264, &cc.egui_ctx);
             s.hwnd = hwnd;
             if let Some(h) = hwnd {
                 extra::mark(h, &s.host, r.monitor);
@@ -421,7 +426,7 @@ impl App {
 
     fn connect(&mut self, ctx: &egui::Context, host: HostEntry) {
         self.error.clear();
-        let mut s = Session::new(host, ctx);
+        let mut s = Session::new(host, self.cfg.h264, ctx);
         s.hwnd = self.hwnd;
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(s.title()));
         self.session = Some(s);
@@ -768,9 +773,16 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, labels:
     let (r, _) = egui::containers::menu::MenuButton::from_button(quality).config(keep_open).ui(ui, |ui| {
         ui.add(egui::Slider::new(&mut cfg.quality, 10..=95).text("畫質"));
         ui.add(egui::Slider::new(&mut cfg.fps, 5..=60).text("每秒張數"));
+        ui.checkbox(&mut cfg.h264, "H.264（省流量）")
+            .on_hover_text("主機也是 v0.1.21 以上才會用；關掉改用 JPEG。按「套用」後重新連線");
         if ui.add(theme::primary("套用".into())).clicked() {
-            s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
             cfg.save();
+            if s.h264 != cfg.h264 {
+                s.h264 = cfg.h264;
+                s.reconnect(ui.ctx());
+            } else {
+                s.send(ClientMsg::Config { quality: Some(cfg.quality), fps: Some(cfg.fps) });
+            }
         }
     });
     r.on_hover_text("畫質與每秒張數");
@@ -831,9 +843,9 @@ fn speed_text(bps: f64) -> String {
 
 /// Ping 與目前的接收速度；寬度固定，數字變動時其他按鈕才不會跟著移動
 fn net_label(ui: &mut egui::Ui, s: &Session) {
-    let (ping, bps, total) = {
+    let (ping, bps, total, codec) = {
         let st = s.conn.stats.lock().unwrap();
-        (st.ping().filter(|_| s.connected), st.bps, s.prior_bytes + st.bytes())
+        (st.ping().filter(|_| s.connected), st.bps, s.prior_bytes + st.bytes(), st.codec)
     };
     let v = ui.visuals();
     let (text, color) = match ping.map(|p| p.as_millis()) {
@@ -843,7 +855,10 @@ fn net_label(ui: &mut egui::Ui, s: &Session) {
             (format!("{} ms · {} · {}", ms.max(1), speed_text(bps), bytes_text(total)), color)
         }
     };
-    let tip = "Ping：送到遠端再回來的時間，越小越順（正在傳畫面時會比較高）\n速度：目前實際收到的資料量，不是網路上限；畫面沒有變動時會接近 0\n最後一個數字：這次連線累計收到的資料量（重新連線也繼續累計）";
+    let mut tip = "Ping：送到遠端再回來的時間，越小越順（正在傳畫面時會比較高）\n速度：目前實際收到的資料量，不是網路上限；畫面沒有變動時會接近 0\n最後一個數字：這次連線累計收到的資料量（重新連線也繼續累計）".to_string();
+    if !codec.is_empty() {
+        tip += &format!("\n畫面格式：{codec}");
+    }
     ui.add_sized([NET_WIDTH, ui.spacing().interact_size.y], egui::Label::new(egui::RichText::new(text).color(color)).truncate())
         .on_hover_text(tip);
 }
@@ -1386,7 +1401,7 @@ mod tests {
     fn window_can_shrink() {
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
-        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, true, &ctx);
         s.remote_name = "DESKTOP-ABCDEFG".into();
         s.monitors = 2;
         let mut bad = Vec::new();
@@ -1405,7 +1420,7 @@ mod tests {
     fn unpinned_bar_auto_hides() {
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
-        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, true, &ctx);
         s.ensure_texture(&ctx, 1920, 1080);
         s.connected = true;
         let mut cfg = ViewerConfig { pin_bar: false, ..Default::default() };
@@ -1472,7 +1487,7 @@ mod tests {
     #[test]
     fn refresh_reconnects_when_stuck() {
         let ctx = egui::Context::default();
-        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, true, &ctx);
         s.connected = true;
         s.refresh(&ctx);
         assert!(s.connected && s.is_refreshing());
@@ -1552,7 +1567,7 @@ mod tests {
     #[test]
     fn zoom_keeps_point_under_cursor() {
         let ctx = egui::Context::default();
-        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, true, &ctx);
         s.size = [1920, 1080];
         let view = Rect::from_min_size(pos2(0.0, 30.0), Vec2::new(960.0, 540.0));
         let (img, scale) = s.layout(view);
@@ -1584,7 +1599,7 @@ mod tests {
     fn pan_with_scroll_bar_and_edge() {
         let ctx = egui::Context::default();
         setup_fonts(&ctx);
-        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, &ctx);
+        let mut s = Session::new(HostEntry { addr: "127.0.0.1:1".into(), ..Default::default() }, true, &ctx);
         s.ensure_texture(&ctx, 1920, 1080); // 測試環境的材質上限是 2048
         let mut cfg = ViewerConfig::default();
         let mut t = 0.0;

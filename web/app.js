@@ -85,7 +85,13 @@ function connect(target) {
   }
   ws.binaryType = 'arraybuffer';
   S.ws = ws;
-  ws.onopen = () => ws.send(JSON.stringify({ t: 'auth', password: target.pw }));
+  ws.onopen = async () => {
+    // 能解 H.264（iOS 16.4 以上）就跟主機說；舊版主機會忽略，照樣送 JPEG
+    const auth = { t: 'auth', password: target.pw };
+    if (await canH264()) auth.codecs = ['h264'];
+    resetH264();
+    if (ws.readyState === 1) ws.send(JSON.stringify(auth));
+  };
   ws.onmessage = (ev) => {
     S.lastMsg = performance.now();
     if (typeof ev.data === 'string') onHostMsg(JSON.parse(ev.data));
@@ -200,7 +206,7 @@ let renderChain = Promise.resolve();
 
 function onFrame(buf) {
   renderChain = renderChain
-    .then(() => drawFrame(buf))
+    .then(() => (new Uint8Array(buf, 0, 1)[0] === 3 ? drawH264(buf) : drawFrame(buf)))
     .catch((e) => console.error('frame', e))
     .then(() => send({ t: 'ack' }));
 }
@@ -220,6 +226,115 @@ function decodeViaImg(blob) {
     img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
     img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
     img.src = url;
+  });
+}
+
+// ───────────────────────── H.264（WebCodecs） ─────────────────────────
+let h264Check = null;
+function canH264() {
+  if (!h264Check) {
+    h264Check = (async () => {
+      try {
+        if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') return false;
+        const r = await VideoDecoder.isConfigSupported({ codec: 'avc1.640033', optimizeForLatency: true });
+        return r.supported === true;
+      } catch (_) {
+        return false;
+      }
+    })();
+  }
+  return h264Check;
+}
+canH264();
+
+const H = { dec: null, codec: '', ts: 0, waiting: [], asked: 0 };
+
+// 請主機重送關鍵幀（半秒內只要一次）
+function askKeyFrame() {
+  if (performance.now() - H.asked < 500) return;
+  H.asked = performance.now();
+  send({ t: 'refresh' });
+}
+
+function resetH264() {
+  if (H.dec) { try { H.dec.close(); } catch (_) {} }
+  H.dec = null;
+  H.codec = '';
+  for (const done of H.waiting.splice(0)) done();
+}
+
+// 從 SPS 讀出 WebCodecs 要的編碼字串（例如 avc1.640033）
+function avcCodec(data) {
+  for (let i = 0; i + 7 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+      const hex = (b) => b.toString(16).padStart(2, '0');
+      return 'avc1.' + hex(data[i + 4]) + hex(data[i + 5]) + hex(data[i + 6]);
+    }
+  }
+  return null;
+}
+
+function newDecoder(codec) {
+  const dec = new VideoDecoder({
+    output: (frame) => {
+      // 編碼時寬高補成偶數，多出來的部分超出畫布會自動被裁掉
+      ctx.drawImage(frame, 0, 0);
+      frame.close();
+      const done = H.waiting.shift();
+      if (done) done();
+    },
+    error: (e) => {
+      console.error('h264', e);
+      resetH264();
+      askKeyFrame();
+    },
+  });
+  dec.configure({ codec, optimizeForLatency: true });
+  return dec;
+}
+
+function drawH264(buf) {
+  const dv = new DataView(buf);
+  const cx = dv.getInt32(1, true);
+  const cy = dv.getInt32(5, true);
+  const key = (dv.getUint8(13) & 1) === 1;
+  const data = new Uint8Array(buf, 14);
+  if (performance.now() > S.localCursorUntil) {
+    S.cx = cx;
+    S.cy = cy;
+    drawCursor();
+  }
+  if (data.length === 0) return;
+  if (key) {
+    const codec = avcCodec(data);
+    if (codec && (!H.dec || codec !== H.codec)) {
+      resetH264();
+      try {
+        H.dec = newDecoder(codec);
+        H.codec = codec;
+      } catch (e) {
+        console.error('h264 configure', e);
+        H.dec = null;
+      }
+    }
+  }
+  if (!H.dec || H.dec.state !== 'configured') {
+    askKeyFrame(); // 還沒有關鍵幀可以開始解
+    return;
+  }
+  // 等這張畫完才回 ack（和 JPEG 一樣），最多等 1 秒免得卡住
+  return new Promise((resolve) => {
+    let finished = false;
+    const done = () => { if (!finished) { finished = true; resolve(); } };
+    H.waiting.push(done);
+    setTimeout(done, 1000);
+    try {
+      H.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: H.ts++ * 33333, data }));
+    } catch (e) {
+      console.error('h264 decode', e);
+      resetH264();
+      askKeyFrame();
+    }
   });
 }
 

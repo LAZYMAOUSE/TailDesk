@@ -10,7 +10,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use taildesk_proto::{normalize_addr, parse_frame, ClientMsg, HostMsg};
+use taildesk_proto::{normalize_addr, parse_frame, parse_h264, ClientMsg, HostMsg, CODEC_H264};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -40,6 +40,8 @@ pub struct Stats {
     last_ping: Option<Duration>,
     /// 最近一秒的接收速度（bit/s）
     pub bps: f64,
+    /// 最近收到的畫面格式
+    pub codec: &'static str,
 }
 
 impl Stats {
@@ -112,7 +114,7 @@ impl Conn {
     }
 }
 
-pub fn spawn(addr: String, password: String, ctx: egui::Context) -> Conn {
+pub fn spawn(addr: String, password: String, h264: bool, ctx: egui::Context) -> Conn {
     let (tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, rx) = std_mpsc::channel();
     let stats = SharedStats::default();
@@ -123,7 +125,7 @@ pub fn spawn(addr: String, password: String, ctx: egui::Context) -> Conn {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let r = rt.block_on(async {
                 tokio::select! {
-                    r = run(addr, password, ev_tx.clone(), cmd_rx, ctx.clone(), st.clone()) => r,
+                    r = run(addr, password, h264, ev_tx.clone(), cmd_rx, ctx.clone(), st.clone()) => r,
                     _ = watchdog(st.clone()) => Err(anyhow::anyhow!("主機沒有回應")),
                 }
             });
@@ -157,6 +159,7 @@ fn must_wait(m: &ClientMsg, clip_pending: bool, holding: bool) -> bool {
 async fn run(
     addr: String,
     password: String,
+    h264: bool,
     ev: std_mpsc::Sender<NetEvent>,
     mut cmds: mpsc::UnboundedReceiver<Out>,
     ctx: egui::Context,
@@ -172,7 +175,10 @@ async fn run(
     let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect).await.map_err(|_| anyhow::anyhow!("連線逾時"))??;
     let (mut sink, mut stream) = ws.split();
     let to_msg = |m: &ClientMsg| Message::text(serde_json::to_string(m).unwrap());
-    sink.send(to_msg(&ClientMsg::Auth { password })).await?;
+    // 能解 H.264 才跟主機說；主機不支援（舊版）或這次用不了時照樣送 JPEG
+    let mut decoder = if h264 { new_decoder() } else { None };
+    let codecs = if decoder.is_some() { vec![CODEC_H264.to_string()] } else { Vec::new() };
+    sink.send(to_msg(&ClientMsg::Auth { password, codecs })).await?;
     let mut name = String::new();
     let mut version = 0;
     // 還沒送完的剪貼簿，以及要等它送完才能送的操作
@@ -257,7 +263,26 @@ async fn run(
                                     Err(e) => eprintln!("JPEG 解碼失敗：{e}"),
                                 }
                             }
+                            if !rects.is_empty() {
+                                stats.lock().unwrap().codec = "JPEG";
+                            }
                             // ack 由 UI 收下畫面後才送（見 poll_net）
+                            let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), rects });
+                        } else if let Some(f) = parse_h264(&b) {
+                            let mut rects = Vec::new();
+                            match decoder.as_mut().map(|d| d.decode(f.data, f.w as usize, f.h as usize)) {
+                                Some(Ok(Some(p))) => {
+                                    rects.push(([0, 0], ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba)));
+                                    stats.lock().unwrap().codec = "H.264";
+                                }
+                                Some(Ok(None)) | None => {}
+                                Some(Err(e)) => {
+                                    // 解壞了：重建解碼器，請主機重送關鍵幀
+                                    eprintln!("H.264 解碼失敗：{e:#}");
+                                    decoder = new_decoder();
+                                    sink.send(to_msg(&ClientMsg::Refresh)).await?;
+                                }
+                            }
                             let _ = ev.send(NetEvent::Frame { cursor: (f.cursor_x, f.cursor_y), rects });
                         } else {
                             sink.send(to_msg(&ClientMsg::Ack)).await?;
@@ -274,6 +299,10 @@ async fn run(
             }
         }
     }
+}
+
+fn new_decoder() -> Option<taildesk_h264::Decoder> {
+    taildesk_h264::Decoder::new().inspect_err(|e| eprintln!("H.264 無法使用，改用 JPEG：{e:#}")).ok()
 }
 
 fn decode_jpeg(data: &[u8]) -> anyhow::Result<ColorImage> {

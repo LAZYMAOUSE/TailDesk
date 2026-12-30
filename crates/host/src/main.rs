@@ -25,7 +25,7 @@ mod server;
 mod service;
 mod session;
 mod update;
-mod web;
+mod video;
 
 use clap::Parser;
 use std::sync::Arc;
@@ -64,6 +64,10 @@ struct Args {
     /// 服務模式是否自動更新（true / false，預設 true）
     #[arg(long, value_name = "true|false")]
     auto_update: Option<bool>,
+
+    /// 客戶端支援時用 H.264 傳畫面（true / false，預設 true）
+    #[arg(long, value_name = "true|false")]
+    h264: Option<bool>,
 
     #[arg(long, hide = true)]
     service: bool,
@@ -196,6 +200,10 @@ fn apply_args(args: &Args) -> anyhow::Result<(config::Config, bool)> {
         cfg.auto_update = on;
         dirty = true;
     }
+    if let Some(on) = args.h264 {
+        cfg.h264 = on;
+        dirty = true;
+    }
     if args.allow_lan {
         cfg.allow_lan = true;
         dirty = true;
@@ -223,12 +231,12 @@ fn print_banner(cfg: &config::Config) {
         println!(" ⚠ 找不到 Tailscale IP，請確認 Tailscale 已登入並連線。");
     }
     for ip in &ips {
-        println!(" iPhone / 瀏覽器：http://{ip}:{}", cfg.port);
+        println!(" 位址：          {ip}:{}", cfg.port);
     }
     if let Ok(name) = std::env::var("COMPUTERNAME") {
-        println!(" MagicDNS：      http://{}:{}", name.to_lowercase(), cfg.port);
+        println!(" MagicDNS：      {}:{}", name.to_lowercase(), cfg.port);
     }
-    println!(" Windows Viewer：taildesk-viewer → 主機填上面的 IP 或名稱");
+    println!(" 用 iPhone 的 TailDesk App 或 Windows 的 taildesk-viewer，主機填上面的位址或名稱");
     if service::is_installed() {
         println!(" 自動更新：{}", if cfg.auto_update { "開啟" } else { "關閉" });
     }

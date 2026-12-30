@@ -1,6 +1,6 @@
-//! TCP 接入：同一個埠同時提供 HTTP（網頁客戶端）與 WebSocket（遠端桌面）。
+//! TCP 接入：WebSocket（遠端桌面）；一般 HTTP 只回一行狀態，給自動更新確認新版有在執行。
 
-use crate::{config::Config, session, tlog, web};
+use crate::{config::Config, session, tlog};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
@@ -105,34 +105,21 @@ async fn handle(mut stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) ->
         let ws = tokio_tungstenite::accept_async(stream).await?;
         session::run(ws, peer, shared).await
     } else {
-        // 讀掉 request header 後回應靜態檔案
+        // 讀掉 request header 後回一行狀態（不再提供瀏覽器版網頁，請用 iOS App 或 Viewer）
         let mut sink = vec![0u8; head.len() + 4];
         stream.read_exact(&mut sink).await?;
-        let path = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .split('?')
-            .next()
-            .unwrap_or("/");
-        let resp = match web::get(path) {
-            Some(a) => {
-                let mut r = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                    a.content_type,
-                    a.body.len()
-                )
-                .into_bytes();
-                r.extend_from_slice(a.body);
-                r
-            }
-            None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_vec(),
-        };
-        stream.write_all(&resp).await?;
+        stream.write_all(status_page().as_bytes()).await?;
         stream.shutdown().await.ok();
         Ok(())
     }
+}
+
+fn status_page() -> String {
+    let body = format!("TailDesk Host v{} is running. Connect with the TailDesk iOS app or Windows Viewer.\n", env!("CARGO_PKG_VERSION"));
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// 不消耗資料，先偷看完整的 HTTP header

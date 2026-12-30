@@ -15,18 +15,28 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_PORT: u16 = 47300;
 /// 2：支援剪貼簿（見 crates/clip）
 /// 3：支援 `visibility`（看不到畫面時暫停傳送）
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4：支援 H.264 畫面（客戶端在 `auth` 的 `codecs` 裡說它能解才會用）
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_IN_FLIGHT: u32 = 2;
 
-/// 二進位訊息類型：畫面更新
+/// 二進位訊息類型：畫面更新（JPEG 區塊）
 pub const BIN_FRAME: u8 = 1;
+/// 二進位訊息類型：畫面更新（H.264）
+pub const BIN_H264: u8 = 3;
+/// `auth` 的 `codecs` 裡代表 H.264 的名稱
+pub const CODEC_H264: &str = "h264";
 
 /// Client → Host
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     /// 驗證密碼（Tailscale 已提供端對端加密）
-    Auth { password: String },
+    Auth {
+        password: String,
+        /// 客戶端能解的畫面格式（例如 ["h264"]）；JPEG 一定支援，不用列。舊版主機會忽略這個欄位
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codecs: Vec<String>,
+    },
     /// 已處理完一個畫面
     Ack,
     /// 要求完整重送畫面
@@ -149,6 +159,51 @@ pub fn encode_frame(cursor: (i32, i32), rects: &[(Rect, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// H.264 畫面：
+///
+/// ```text
+/// u8  type = BIN_H264
+/// i32 cursor_x
+/// i32 cursor_y
+/// u16 w, u16 h     畫面實際大小（編碼時可能補成偶數，解碼後裁掉）
+/// u8  flags        bit0 = 關鍵幀
+/// [..] Annex B 資料（SPS / PPS / 畫面）
+/// ```
+pub fn encode_h264(cursor: (i32, i32), w: u32, h: u32, key: bool, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 14);
+    out.push(BIN_H264);
+    out.extend_from_slice(&cursor.0.to_le_bytes());
+    out.extend_from_slice(&cursor.1.to_le_bytes());
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(key as u8);
+    out.extend_from_slice(data);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct H264Frame<'a> {
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub key: bool,
+    pub data: &'a [u8],
+}
+
+pub fn parse_h264(buf: &[u8]) -> Option<H264Frame<'_>> {
+    let mut p = Reader { buf, pos: 0 };
+    if p.u8()? != BIN_H264 {
+        return None;
+    }
+    let cursor_x = p.i32()?;
+    let cursor_y = p.i32()?;
+    let w = p.u16()? as u32;
+    let h = p.u16()? as u32;
+    let key = p.u8()? & 1 != 0;
+    Some(H264Frame { cursor_x, cursor_y, w, h, key, data: &buf[p.pos..] })
+}
+
 pub fn parse_frame(buf: &[u8]) -> Option<Frame<'_>> {
     let mut p = Reader { buf, pos: 0 };
     if p.u8()? != BIN_FRAME {
@@ -230,6 +285,34 @@ mod tests {
         assert_eq!(m, ClientMsg::Config { quality: Some(50), fps: None });
         let m: ClientMsg = serde_json::from_str(r#"{"t":"release_all"}"#).unwrap();
         assert_eq!(m, ClientMsg::ReleaseAll);
+    }
+
+    #[test]
+    fn h264_frame_roundtrip() {
+        let buf = encode_h264((-3, 900), 2561, 1440, true, &[0, 0, 0, 1, 0x67]);
+        let f = parse_h264(&buf).unwrap();
+        assert_eq!(f, H264Frame { cursor_x: -3, cursor_y: 900, w: 2561, h: 1440, key: true, data: &[0, 0, 0, 1, 0x67] });
+        assert!(parse_frame(&buf).is_none(), "JPEG 的解析不能把 H.264 當成 JPEG");
+        assert!(parse_h264(&buf[..10]).is_none());
+        assert!(parse_h264(&encode_frame((0, 0), &[])).is_none());
+    }
+
+    /// codecs 是後加的欄位：舊版客戶端不送、舊版主機看不懂都要能用
+    #[test]
+    fn auth_codecs_compat() {
+        let old: ClientMsg = serde_json::from_str(r#"{"t":"auth","password":"pw"}"#).unwrap();
+        assert_eq!(old, ClientMsg::Auth { password: "pw".into(), codecs: vec![] });
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"t":"auth","password":"pw"}"#);
+        let new = ClientMsg::Auth { password: "pw".into(), codecs: vec![CODEC_H264.into()] };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(json, r#"{"t":"auth","password":"pw","codecs":["h264"]}"#);
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum OldClientMsg {
+            Auth { password: String },
+        }
+        let OldClientMsg::Auth { password } = serde_json::from_str(&json).unwrap();
+        assert_eq!(password, "pw");
     }
 
     /// 網頁版直接送 JSON，格式要固定

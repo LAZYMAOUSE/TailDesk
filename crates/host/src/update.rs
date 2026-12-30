@@ -135,7 +135,7 @@ fn retry(f: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
     f()
 }
 
-/// 新版要能回應網頁，而且隔幾秒後仍然正常
+/// 新版要能回應 HTTP，而且隔幾秒後仍然正常
 fn healthy(port: u16) -> bool {
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
