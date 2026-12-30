@@ -16,6 +16,72 @@ enum CapCmd {
     Ack,
     Refresh,
     Config { quality: Option<u8>, fps: Option<u8> },
+    Visibility { hidden: bool },
+}
+
+/// 看不到畫面時多久送一次心跳（空的畫面），讓控制端知道連線還在
+const HEARTBEAT: Duration = Duration::from_secs(3);
+
+/// 自動降畫質：連續整張重傳這麼久就降，局部變動或靜止這麼久就恢復
+const AUTO_QUALITY_AFTER: Duration = Duration::from_secs(1);
+/// 自動降畫質時的上限
+const AUTO_QUALITY_MAX: u8 = 50;
+
+/// 一個影格屬於哪種變動
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    /// 變動太大，整張重傳（看影片、捲動整頁）
+    Full,
+    /// 局部變動
+    Partial,
+    /// 沒有變動
+    Idle,
+    /// 主動要求的整張重送（剛連上、重新整理、切換螢幕）；不算變動
+    Forced,
+}
+
+/// 整張重傳持續一段時間就暫時降畫質（不降 FPS），恢復後換回設定值並重送整張
+#[derive(Debug, Default)]
+struct AutoQuality {
+    full_since: Option<Instant>,
+    calm_since: Option<Instant>,
+    lowered: bool,
+}
+
+impl AutoQuality {
+    /// 回傳 true 代表剛恢復成設定的畫質，要重送整張（不然模糊的畫面會留著）
+    fn update(&mut self, now: Instant, change: Change) -> bool {
+        match change {
+            Change::Forced => {}
+            Change::Full => {
+                self.calm_since = None;
+                let since = *self.full_since.get_or_insert(now);
+                if now.duration_since(since) >= AUTO_QUALITY_AFTER {
+                    self.lowered = true;
+                }
+            }
+            Change::Partial | Change::Idle => {
+                self.full_since = None;
+                if self.lowered {
+                    let since = *self.calm_since.get_or_insert(now);
+                    if now.duration_since(since) >= AUTO_QUALITY_AFTER {
+                        *self = Self::default();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn quality(&self, setting: u8) -> u8 {
+        if self.lowered { setting.min(AUTO_QUALITY_MAX) } else { setting }
+    }
+}
+
+/// 解析客戶端的文字訊息；不認得（例如更新版客戶端的新訊息）就回傳 None，由呼叫端略過
+fn parse_client(text: &str) -> Option<ClientMsg> {
+    serde_json::from_str(text).ok()
 }
 
 /// 輸入執行緒依序處理的工作；剪貼簿也放在這裡，後面的 Ctrl+V 才會貼到新內容
@@ -63,6 +129,8 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     let area = Arc::new(Mutex::new(first_area));
     sink.send(json(&HostMsg::AuthOk { w: first_area.w, h: first_area.h })).await?;
     sink.send(monitors_msg(sel.load(Ordering::SeqCst))).await?;
+    let started = Instant::now();
+    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let count = shared.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     tlog!("[{peer}] 已連線（目前 {count} 個連線）");
 
@@ -77,8 +145,10 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
         .spawn(move || capture_loop(cap_out, cmd_rx, q, f, cap_sel, cap_area))?;
     let ctl_out = out_tx;
 
+    let counter = sent.clone();
     let writer = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
+            counter.fetch_add(m.len() as u64, Ordering::Relaxed);
             if sink.send(m).await.is_err() {
                 break;
             }
@@ -132,13 +202,16 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
                 Message::Close(_) => break,
                 _ => continue,
             };
-            let Ok(cm) = serde_json::from_str::<ClientMsg>(text) else { continue };
+            let Some(cm) = parse_client(text) else { continue };
             match cm {
                 ClientMsg::Ack => {
                     let _ = cmd_tx.send(CapCmd::Ack);
                 }
                 ClientMsg::Refresh => {
                     let _ = cmd_tx.send(CapCmd::Refresh);
+                }
+                ClientMsg::Visibility { hidden } => {
+                    let _ = cmd_tx.send(CapCmd::Visibility { hidden });
                 }
                 ClientMsg::Config { quality, fps } => {
                     let _ = cmd_tx.send(CapCmd::Config { quality, fps });
@@ -173,7 +246,7 @@ pub async fn run(ws: WebSocketStream<TcpStream>, peer: SocketAddr, shared: Arc<S
     })
     .await;
     let count = shared.sessions.fetch_sub(1, Ordering::SeqCst) - 1;
-    tlog!("[{peer}] 已中斷（目前 {count} 個連線）");
+    tlog!("[{peer}] 已中斷（目前 {count} 個連線）：{}", usage_text(started.elapsed(), sent.load(Ordering::Relaxed)));
     result
 }
 
@@ -198,6 +271,9 @@ fn capture_loop(
     let mut fail_logged = false;
     let mut cur_id: i64 = -1;
     let mut sent_shapes = std::collections::HashSet::<i64>::new();
+    let mut hidden = false;
+    let mut last_beat = Instant::now();
+    let mut auto = AutoQuality::default();
 
     'outer: loop {
         let tick = Instant::now();
@@ -227,6 +303,12 @@ fn capture_loop(
             match r {
                 Some(CapCmd::Ack) => credits = (credits + 1).min(MAX_IN_FLIGHT),
                 Some(CapCmd::Refresh) => prev.clear(),
+                Some(CapCmd::Visibility { hidden: h }) => {
+                    if hidden && !h {
+                        prev.clear(); // 看得到了：重送整張
+                    }
+                    hidden = h;
+                }
                 Some(CapCmd::Config { quality: q, fps: f }) => {
                     if let Some(q) = q {
                         quality = q.clamp(10, 95);
@@ -240,6 +322,31 @@ fn capture_loop(
             }
         }
         waiting_since = None;
+
+        // 控制端看不到畫面：不擷取也不送畫面，只定時送空的畫面當心跳
+        if hidden {
+            if last_beat.elapsed() >= HEARTBEAT {
+                if out.blocking_send(Message::binary(encode_frame(last_cursor, &[]))).is_err() {
+                    break;
+                }
+                credits -= 1;
+                last_beat = Instant::now();
+            }
+            match cmds.recv_timeout(Duration::from_millis(250)) {
+                Ok(CapCmd::Visibility { hidden: false }) => {
+                    hidden = false;
+                    prev.clear();
+                }
+                Ok(CapCmd::Ack) => credits = (credits + 1).min(MAX_IN_FLIGHT),
+                Ok(CapCmd::Config { quality: q, fps: f }) => {
+                    quality = q.map_or(quality, |q| q.clamp(10, 95));
+                    fps = f.map_or(fps, |f| f.clamp(1, 60));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            continue;
+        }
 
         // 使用者看到的桌面換了（例如跳出 UAC、鎖定畫面）：跟過去並重送整張
         if desk.sync() {
@@ -286,9 +393,20 @@ fn capture_loop(
             }
         }
 
+        let forced = prev.is_empty();
         let rects = encode::dirty_rects(&prev, &cap.buf, w as usize, h as usize);
         let (gx, gy) = capture::cursor_pos();
         let cursor = (gx - rect.x, gy - rect.y);
+
+        let change = match rects.as_slice() {
+            _ if forced => Change::Forced,
+            [] => Change::Idle,
+            [r] if r.w == w && r.h == h => Change::Full,
+            _ => Change::Partial,
+        };
+        if auto.update(Instant::now(), change) {
+            prev.clear(); // 換回設定的畫質，下一張整張重送
+        }
 
         if rects.is_empty() && cursor == last_cursor {
             // 畫面靜止超過 1 秒就降到約 10fps 檢查，省 CPU
@@ -303,7 +421,7 @@ fn capture_loop(
 
         let mut encoded = Vec::with_capacity(rects.len());
         for r in rects {
-            match encode::encode_rect(&cap.buf, w as usize, r, quality, &mut scratch) {
+            match encode::encode_rect(&cap.buf, w as usize, r, auto.quality(quality), &mut scratch) {
                 Ok(d) => encoded.push((r, d)),
                 Err(e) => tlog!("JPEG 編碼失敗：{e}"),
             }
@@ -313,12 +431,20 @@ fn capture_loop(
             break;
         }
         credits -= 1;
+        last_beat = Instant::now();
         last_cursor = cursor;
         // 交換緩衝區：下一次擷取直接寫進舊的 prev，省一次複製
         std::mem::swap(&mut prev, &mut cap.buf);
 
         sleep_until(tick + frame_interval(fps));
     }
+}
+
+/// 「連線 12 分鐘，傳送 345.6 MB」
+fn usage_text(time: Duration, bytes: u64) -> String {
+    let mins = time.as_secs() / 60;
+    let time = if mins == 0 { format!("{} 秒", time.as_secs()) } else { format!("{mins} 分鐘") };
+    format!("連線 {time}，傳送 {:.1} MB", bytes as f64 / 1e6)
 }
 
 fn frame_interval(fps: u8) -> Duration {
@@ -329,5 +455,80 @@ fn sleep_until(t: Instant) {
     let now = Instant::now();
     if t > now {
         std::thread::sleep(t - now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn auto_quality_lowers_after_one_second_of_full_frames() {
+        let t0 = Instant::now();
+        let mut a = AutoQuality::default();
+        // 30fps 連續整張重傳：滿 1 秒才降
+        for ms in (0..1000).step_by(33) {
+            assert!(!a.update(at(t0, ms), Change::Full));
+            assert_eq!(a.quality(60), 60, "{ms} ms 還不該降");
+        }
+        a.update(at(t0, 1000), Change::Full);
+        assert_eq!(a.quality(60), 50);
+        assert_eq!(a.quality(40), 40, "設定本來就比較低時不變");
+        assert_eq!(a.quality(95), 50);
+    }
+
+    #[test]
+    fn auto_quality_needs_continuous_full_frames() {
+        let t0 = Instant::now();
+        let mut a = AutoQuality::default();
+        a.update(at(t0, 0), Change::Full);
+        a.update(at(t0, 600), Change::Partial); // 中斷就重新計時
+        a.update(at(t0, 700), Change::Full);
+        a.update(at(t0, 1500), Change::Full);
+        assert_eq!(a.quality(60), 60);
+        a.update(at(t0, 1700), Change::Full);
+        assert_eq!(a.quality(60), 50);
+    }
+
+    #[test]
+    fn auto_quality_restores_after_one_calm_second() {
+        let t0 = Instant::now();
+        let mut a = AutoQuality::default();
+        a.update(at(t0, 0), Change::Full);
+        a.update(at(t0, 1000), Change::Full);
+        assert_eq!(a.quality(60), 50);
+        // 局部變動或靜止不到 1 秒：維持
+        assert!(!a.update(at(t0, 1100), Change::Partial));
+        assert!(!a.update(at(t0, 1500), Change::Idle));
+        assert_eq!(a.quality(60), 50);
+        // 又整張重傳：重新計算
+        assert!(!a.update(at(t0, 1600), Change::Full));
+        assert!(!a.update(at(t0, 1700), Change::Idle));
+        assert!(!a.update(at(t0, 2600), Change::Partial));
+        // 滿 1 秒：恢復並要求重送整張
+        assert!(a.update(at(t0, 2700), Change::Idle));
+        assert_eq!(a.quality(60), 60);
+        // 恢復時的整張重送不算變動，不會又被降下去
+        for ms in (2700..5000).step_by(33) {
+            assert!(!a.update(at(t0, ms), Change::Forced));
+        }
+        assert_eq!(a.quality(60), 60);
+    }
+
+    #[test]
+    fn ignores_unknown_client_messages() {
+        assert_eq!(parse_client(r#"{"t":"visibility","hidden":true}"#), Some(ClientMsg::Visibility { hidden: true }));
+        assert_eq!(parse_client(r#"{"t":"from_the_future"}"#), None);
+        assert_eq!(parse_client("{"), None);
+    }
+
+    #[test]
+    fn usage_log_text() {
+        assert_eq!(usage_text(Duration::from_secs(42), 1_234_567), "連線 42 秒，傳送 1.2 MB");
+        assert_eq!(usage_text(Duration::from_secs(3725), 2_500_000_000), "連線 62 分鐘，傳送 2500.0 MB");
     }
 }

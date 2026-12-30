@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 47300;
 /// 2：支援剪貼簿（見 crates/clip）
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3：支援 `visibility`（看不到畫面時暫停傳送）
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_IN_FLIGHT: u32 = 2;
 
 /// 二進位訊息類型：畫面更新
@@ -53,6 +54,9 @@ pub enum ClientMsg {
     CtrlAltDel,
     /// 切換螢幕：index 對應 Monitors.list；-1 = 全部螢幕
     SelectMonitor { index: i32 },
+    /// 控制端看不到畫面（最小化、切到背景）時送 hidden=true，主機暫停傳送畫面；
+    /// 看得到時送 hidden=false，主機重送整張並恢復。舊版主機不認得，會直接忽略。
+    Visibility { hidden: bool },
 }
 
 /// Host → Client
@@ -226,5 +230,38 @@ mod tests {
         assert_eq!(m, ClientMsg::Config { quality: Some(50), fps: None });
         let m: ClientMsg = serde_json::from_str(r#"{"t":"release_all"}"#).unwrap();
         assert_eq!(m, ClientMsg::ReleaseAll);
+    }
+
+    /// 網頁版直接送 JSON，格式要固定
+    #[test]
+    fn visibility_shape() {
+        let m = ClientMsg::Visibility { hidden: true };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"t":"visibility","hidden":true}"#);
+        let m: ClientMsg = serde_json::from_str(r#"{"t":"visibility","hidden":false}"#).unwrap();
+        assert_eq!(m, ClientMsg::Visibility { hidden: false });
+    }
+
+    /// 舊版主機的 ClientMsg 沒有 visibility：解析失敗，主機會跳過這則訊息（見 host 的 session.rs）
+    #[test]
+    fn old_host_rejects_visibility() {
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldClientMsg {
+            Ack,
+            Refresh,
+            SelectMonitor { index: i32 },
+        }
+        let new = serde_json::to_string(&ClientMsg::Visibility { hidden: true }).unwrap();
+        assert!(serde_json::from_str::<OldClientMsg>(&new).is_err());
+        assert!(serde_json::from_str::<OldClientMsg>(r#"{"t":"refresh"}"#).is_ok());
+    }
+
+    /// 新版主機遇到之後才加的訊息也一樣：解析失敗，不能讓連線中斷
+    #[test]
+    fn unknown_messages_fail_to_parse() {
+        for s in [r#"{"t":"from_the_future","x":1}"#, r#"{"t":"visibility"}"#, "not json"] {
+            assert!(serde_json::from_str::<ClientMsg>(s).is_err(), "{s}");
+        }
     }
 }

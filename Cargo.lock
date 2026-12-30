@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-clip"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-host"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "clap",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-proto"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-update"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "serde",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "taildesk-viewer"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "eframe",

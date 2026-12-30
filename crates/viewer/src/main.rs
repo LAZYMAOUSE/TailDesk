@@ -41,7 +41,7 @@ struct ViewerConfig {
 
 impl Default for ViewerConfig {
     fn default() -> Self {
-        Self { hosts: Vec::new(), quality: 75, fps: 30, auto_update: true, pin_bar: true }
+        Self { hosts: Vec::new(), quality: 60, fps: 30, auto_update: true, pin_bar: true }
     }
 }
 
@@ -95,6 +95,10 @@ struct Session {
     clip: bool,
     /// 已經處理過的本機剪貼簿編號
     clip_seq: u32,
+    /// 之前的連線（自動重連前）收到的位元組
+    prior_bytes: u64,
+    /// 已經告訴主機的「看不到畫面」狀態；None = 這條連線還沒說過
+    told_hidden: Option<bool>,
     /// 完整工具列需要的寬度；視窗比它窄就收成「☰」選單
     bar_width: f32,
     monitors: usize,
@@ -146,6 +150,8 @@ impl Session {
             bar: AutoBar::default(),
             clip: false,
             clip_seq: 0,
+            prior_bytes: 0,
+            told_hidden: None,
             bar_width: 0.0,
             monitors: 1,
             monitor: 0,
@@ -171,6 +177,8 @@ impl Session {
         self.release_at = None;
         self.pressed.clear();
         self.status = "重新連線中…".into();
+        self.prior_bytes += self.conn.stats.lock().unwrap().bytes();
+        self.told_hidden = None;
         self.conn = net::spawn(self.host.addr.clone(), self.host.password.clone(), ctx.clone());
     }
 
@@ -618,7 +626,7 @@ impl eframe::App for App {
     /// 視窗最小化時 eframe 只會呼叫這裡、不會呼叫 `ui`，所以網路事件一律在這裡處理
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let Some(mut s) = self.session.take() else { return };
-        let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().visible() == Some(false));
         let outcome = poll_net(ctx, &mut s, &mut self.cfg, hidden);
         self.finish(ctx, s, outcome);
     }
@@ -646,6 +654,11 @@ fn blit(dst: &mut ColorImage, pos: [usize; 2], src: &ColorImage) {
 
 /// 處理網路事件與自動重連。`hidden`（最小化）時照常接收，還原時立刻就是最新畫面。
 fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden: bool) -> Outcome {
+    // 看不到畫面時請主機暫停傳送（舊版主機不認得會忽略，照常傳送，下面照樣收）
+    if s.connected && s.told_hidden != Some(hidden) {
+        s.told_hidden = Some(hidden);
+        s.send(ClientMsg::Visibility { hidden });
+    }
     if s.stale && !hidden {
         s.stale = false;
         if let Some(tex) = &mut s.tex {
@@ -656,6 +669,7 @@ fn poll_net(ctx: &egui::Context, s: &mut Session, cfg: &mut ViewerConfig, hidden
         match ev {
             net::NetEvent::Connected { name, w, h, clip } => {
                 s.clip = clip;
+                s.told_hidden = None; // 新連線，主機預設看得到
                 s.connected = true;
                 s.ever_connected = true;
                 s.retries = 0;
@@ -798,7 +812,18 @@ fn bar_tools(ui: &mut egui::Ui, s: &mut Session, cfg: &mut ViewerConfig, labels:
     }
 }
 
-const NET_WIDTH: f32 = 130.0;
+const NET_WIDTH: f32 = 200.0;
+
+/// 「845 KB」「12.3 MB」「1.25 GB」
+fn bytes_text(b: u64) -> String {
+    let b = b as f64;
+    match b {
+        _ if b < 1e6 => format!("{:.0} KB", b / 1e3),
+        _ if b < 1e8 => format!("{:.1} MB", b / 1e6),
+        _ if b < 1e9 => format!("{:.0} MB", b / 1e6),
+        _ => format!("{:.2} GB", b / 1e9),
+    }
+}
 
 fn speed_text(bps: f64) -> String {
     if bps >= 999_500.0 { format!("{:.1} Mbps", bps / 1e6) } else { format!("{:.0} Kbps", bps / 1e3) }
@@ -806,19 +831,19 @@ fn speed_text(bps: f64) -> String {
 
 /// Ping 與目前的接收速度；寬度固定，數字變動時其他按鈕才不會跟著移動
 fn net_label(ui: &mut egui::Ui, s: &Session) {
-    let (ping, bps) = {
+    let (ping, bps, total) = {
         let st = s.conn.stats.lock().unwrap();
-        (st.ping().filter(|_| s.connected), st.bps)
+        (st.ping().filter(|_| s.connected), st.bps, s.prior_bytes + st.bytes())
     };
     let v = ui.visuals();
     let (text, color) = match ping.map(|p| p.as_millis()) {
         None => ("– ms".to_string(), v.weak_text_color()),
         Some(ms) => {
             let color = if ms >= 300 { v.error_fg_color } else if ms >= 120 { v.warn_fg_color } else { v.text_color() };
-            (format!("{} ms · {}", ms.max(1), speed_text(bps)), color)
+            (format!("{} ms · {} · {}", ms.max(1), speed_text(bps), bytes_text(total)), color)
         }
     };
-    let tip = "Ping：送到遠端再回來的時間，越小越順（正在傳畫面時會比較高）\n速度：目前實際收到的資料量，不是網路上限；畫面沒有變動時會接近 0";
+    let tip = "Ping：送到遠端再回來的時間，越小越順（正在傳畫面時會比較高）\n速度：目前實際收到的資料量，不是網路上限；畫面沒有變動時會接近 0\n最後一個數字：這次連線累計收到的資料量（重新連線也繼續累計）";
     ui.add_sized([NET_WIDTH, ui.spacing().interact_size.y], egui::Label::new(egui::RichText::new(text).color(color)).truncate())
         .on_hover_text(tip);
 }
@@ -1255,11 +1280,7 @@ fn handle_input(ui: &mut egui::Ui, s: &mut Session, img_rect: Rect, input_rect: 
                 }
                 s.send(ClientMsg::Key { code, down: pressed });
             }
-            Event::WindowFocused(false) => {
-                if !s.pressed.is_empty() {
-                    s.release_all();
-                }
-            }
+            Event::WindowFocused(false) if !s.pressed.is_empty() => s.release_all(),
             _ => {}
         }
     }
@@ -1459,6 +1480,14 @@ mod tests {
         s.refresh(&ctx);
         assert!(!s.connected && !s.is_refreshing());
         assert!(!s.conn.stats.lock().unwrap().silent_for(Duration::from_secs(3)), "要換成新的連線");
+    }
+
+    #[test]
+    fn byte_units() {
+        assert_eq!(bytes_text(845_000), "845 KB");
+        assert_eq!(bytes_text(12_340_000), "12.3 MB");
+        assert_eq!(bytes_text(345_600_000), "346 MB");
+        assert_eq!(bytes_text(1_250_000_000), "1.25 GB");
     }
 
     #[test]

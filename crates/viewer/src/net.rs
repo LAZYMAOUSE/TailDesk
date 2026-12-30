@@ -49,6 +49,11 @@ impl Stats {
         self.last_ping.map(|p| p.max(waiting.unwrap_or_default()))
     }
 
+    /// 這條連線收到的位元組總數
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// 送出 Ping 後，超過 `t` 完全沒有收到任何資料
     pub fn silent_for(&self, t: Duration) -> bool {
         self.ping_sent.is_some_and(|p| p.elapsed() > t) && self.last_rx.is_none_or(|r| r.elapsed() > t)

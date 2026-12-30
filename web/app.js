@@ -36,7 +36,7 @@ const prefs = Object.assign({
   speed: 1.6,
   scrollSpeed: 1.0,
   natural: true,
-  quality: 70,
+  quality: 60,
   fps: 30,
 }, JSON.parse(store.get('td.prefs') || '{}'));
 const savePrefs = () => store.set('td.prefs', JSON.stringify(prefs));
@@ -142,6 +142,7 @@ function onHostMsg(m) {
       $('#login').hidden = true;
       showUI(true);
       send({ t: 'config', quality: prefs.quality, fps: prefs.fps });
+      if (document.hidden) send({ t: 'visibility', hidden: true });
       native('idle', true);
       if (S.wantMonitor && S.monitor != null) send({ t: 'select_monitor', index: S.monitor });
       rememberTarget();
@@ -1174,10 +1175,13 @@ function checkAlive() {
 
 // 背景 / 前景
 document.addEventListener('visibilitychange', () => {
+  // 看不到畫面時請主機暫停傳送，回來時主機會重送整張（舊版主機不認得會忽略）
   if (document.hidden) {
     VK.release();
     send({ t: 'release_all' });
+    send({ t: 'visibility', hidden: true });
   } else if (S.authed) {
+    send({ t: 'visibility', hidden: false });
     checkAlive();
   } else if (S.everAuthed && !S.authed && !S.manualClose && S.target) {
     S.retry = 1; // 大於 0：這次失敗會繼續重試，不會跳回登入頁

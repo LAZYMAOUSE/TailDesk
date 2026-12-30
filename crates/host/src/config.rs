@@ -52,7 +52,7 @@ impl Default for Config {
         Self {
             password: String::new(),
             port: taildesk_proto::DEFAULT_PORT,
-            quality: 70,
+            quality: 60,
             fps: 30,
             allow_lan: false,
             auto_update: true,

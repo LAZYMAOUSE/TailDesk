@@ -79,7 +79,7 @@
 ```powershell
 taildesk-host.exe --set-password 我的密碼   # 自訂密碼
 taildesk-host.exe --new-password            # 重新產生隨機密碼
-taildesk-host.exe --quality 60 --fps 24     # 預設畫質 / 每秒張數
+taildesk-host.exe --quality 60 --fps 30     # 預設畫質（預設 60）/ 每秒張數（預設 30）
 taildesk-host.exe --port 47300
 ```
 
@@ -110,8 +110,9 @@ Safari 打開 `http://100.x.y.z:47300` → 分享 →「加入主畫面」，就
 - 工具列「視窗 1 2…」：每個遠端螢幕可以各開一個獨立視窗。亮著代表開著，點一下開啟或關閉；各視窗大小、位置互不影響，「中斷」會關閉全部
 - 按住滑鼠可以直接從一個視窗拖到另一個視窗，遠端的程式視窗或檔案會跟著移到那個螢幕（兩個視窗都要看得到）
 - 工具列的圖釘：釘住就一直顯示；取消釘選會自動隱藏，滑鼠停在畫面最上緣才顯示
-- 工具列顯示 Ping 與目前的接收速度；延遲偏高會變黃、變紅
-- 縮小視窗時畫面照常更新；「🔄」在連線卡住時會直接重新連線，10 秒沒有回應也會自動重連
+- 工具列顯示 Ping、目前的接收速度和這次連線累計的流量；延遲偏高會變黃、變紅。主機的 host.log 也會在每次斷線時記下連線時間與傳送量
+- 省流量：Viewer 最小化、網頁版或 App 切到背景時，主機暫停傳送畫面（只留心跳），回來時立刻重送整張（主機要 v0.1.20 以上；舊版主機照常傳送）。「🔄」在連線卡住時會直接重新連線，10 秒沒有回應也會自動重連
+- 畫面大幅變動（看影片、捲動整頁）持續 1 秒以上時，自動把畫質降到 50（不降每秒張數）；恢復成局部變動或靜止 1 秒後換回原本的畫質並重送整張
 - Ctrl+C / Ctrl+V 等快捷鍵會原樣傳到遠端
 - 在本機複製文字或圖片後，切到 Viewer 就能在遠端直接 `Ctrl+V` 貼上（Host 與 Viewer 都要 v0.1.18 以上；目前只有本機 → 遠端）
 - 工具列「輸入剪貼簿文字」：把文字直接打到遠端，給不能貼上的地方用（例如登入畫面）
@@ -161,8 +162,9 @@ cd ios && xcodegen generate && open TailDesk.xcodeproj
 
 見 [crates/proto/src/lib.rs](crates/proto/src/lib.rs)。
 
-- Client → Host：JSON（`auth`、`ack`、`move`、`button`、`wheel`、`key`、`text`、`config`…），按鍵使用 W3C `KeyboardEvent.code` 名稱
+- Client → Host：JSON（`auth`、`ack`、`move`、`button`、`wheel`、`key`、`text`、`config`、`visibility`…），按鍵使用 W3C `KeyboardEvent.code` 名稱
 - Host → Client：JSON（`hello`、`auth_ok`、`size`…）＋ 二進位畫面（游標位置 + 多個 JPEG 區塊）
+- 主機收到不認得的訊息會忽略，所以新舊版本的主機、Viewer、網頁版可以互連
 
 ## 目前限制與後續方向
 

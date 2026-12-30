@@ -76,7 +76,7 @@ pub fn shape(id: i64) -> Option<Shape> {
             rgba[i * 4 + 3] = a as u8;
         }
         // 反色游標（例如文字輸入的 I 形）加上白色外框，深色、淺色背景都看得到
-        let (wi, hi) = (w as i32, h as i32);
+        let (wi, hi) = (w, h);
         for y in 0..hi {
             for x in 0..wi {
                 let i = (y * wi + x) as usize;
