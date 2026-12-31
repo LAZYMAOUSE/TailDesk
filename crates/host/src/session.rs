@@ -307,14 +307,17 @@ fn capture_loop(
 
         let rect = capture::select_rect(sel.load(Ordering::SeqCst));
         *area.lock().unwrap() = rect;
-        if let Err(e) = cap.capture(rect) {
-            if !fail_logged {
-                tlog!("擷取失敗：{e:#}");
-                fail_logged = true;
+        let fresh = match cap.capture(rect) {
+            Ok(f) => f,
+            Err(e) => {
+                if !fail_logged {
+                    tlog!("擷取失敗：{e:#}");
+                    fail_logged = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
-        }
+        };
         fail_logged = false;
 
         let (w, h) = (cap.w, cap.h);
@@ -345,7 +348,8 @@ fn capture_loop(
         }
 
         let forced = prev.is_empty();
-        let changed = forced || prev != cap.buf;
+        // DXGI 說沒有新畫面時不用比對
+        let changed = forced || (fresh && prev != cap.buf);
         let (gx, gy) = capture::cursor_pos();
         let cursor = (gx - rect.x, gy - rect.y);
 
@@ -397,8 +401,8 @@ fn capture_loop(
         last_beat = Instant::now();
         last_cursor = cursor;
         if changed {
-            // 交換緩衝區：下一次擷取直接寫進舊的 prev，省一次複製
-            std::mem::swap(&mut prev, &mut cap.buf);
+            // 用複製而不是交換：DXGI 只更新有變的螢幕，cap.buf 要保持完整
+            prev.clone_from(&cap.buf);
         }
 
         sleep_until(tick + frame_interval(fps));

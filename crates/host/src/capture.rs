@@ -1,11 +1,13 @@
-//! GDI 螢幕擷取（可選任一螢幕或整個虛擬桌面）。
+//! 螢幕擷取（可選任一螢幕或整個虛擬桌面）。
 //!
-//! 選 GDI BitBlt 而非 DXGI Desktop Duplication 的原因：程式碼小、相容性最好
-//! （RDP 工作階段、遠端顯示卡、舊驅動都能用）。1080p 單張約 5~15ms，足夠 30fps。
-//! 之後若要更高效能，可在這裡換成 DXGI，其他模組不用改。
+//! 優先用 DXGI Desktop Duplication（[`crate::dxgi`]）：顯示卡直接複製、畫面沒變時不用做事。
+//! DXGI 打不開時（鎖定畫面 / UAC 安全桌面、遠端桌面工作階段、舊驅動）改用 GDI BitBlt，
+//! 之後每 10 秒再試一次 DXGI。
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 use taildesk_proto::MonitorInfo;
 use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -97,19 +99,93 @@ pub fn cursor_pos() -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// 擷取器：優先用 DXGI Desktop Duplication，打不開或出錯時改用 GDI，過一陣子再試 DXGI。
 pub struct Capturer {
-    mem_dc: HDC,
-    bitmap: HBITMAP,
-    old: HGDIOBJ,
+    gdi: Gdi,
+    dxgi: Option<crate::dxgi::Dxgi>,
+    /// DXGI 失敗後，什麼時候再試
+    dxgi_retry: Option<Instant>,
+    area: Option<MonitorInfo>,
     pub w: u32,
     pub h: u32,
-    /// BGRA，top-down，stride = w * 4
+    /// BGRA，top-down，stride = w * 4。兩次擷取之間內容保持不變（DXGI 只更新有變的螢幕）。
     pub buf: Vec<u8>,
 }
 
+/// 目前在用哪一種擷取（0 = 還沒用過、1 = DXGI、2 = GDI），只在換方式時寫 log
+static METHOD: AtomicU8 = AtomicU8::new(0);
+
+fn note_method(m: u8, why: &str) {
+    if METHOD.swap(m, Ordering::Relaxed) != m {
+        match m {
+            1 => crate::tlog!("螢幕擷取：DXGI"),
+            _ => crate::tlog!("螢幕擷取：GDI{why}"),
+        }
+    }
+}
+
+const DXGI_RETRY: Duration = Duration::from_secs(10);
+
 impl Capturer {
     pub fn new() -> Self {
-        Self { mem_dc: null_mut(), bitmap: null_mut(), old: null_mut(), w: 0, h: 0, buf: Vec::new() }
+        Self { gdi: Gdi::new(), dxgi: None, dxgi_retry: None, area: None, w: 0, h: 0, buf: Vec::new() }
+    }
+
+    /// 擷取一張畫面到 `self.buf`。回傳 false 代表畫面確定沒變（`buf` 沒動）。
+    pub fn capture(&mut self, area: MonitorInfo) -> anyhow::Result<bool> {
+        if self.area != Some(area) {
+            self.area = Some(area);
+            self.w = area.w;
+            self.h = area.h;
+            self.buf.clear();
+            self.buf.resize((area.w * area.h * 4) as usize, 0);
+            self.dxgi = None;
+        }
+        if self.dxgi_retry.is_none_or(|t| Instant::now() >= t) {
+            match self.capture_dxgi(area) {
+                Ok(fresh) => {
+                    self.dxgi_retry = None;
+                    note_method(1, "");
+                    return Ok(fresh);
+                }
+                Err(e) => {
+                    self.dxgi = None;
+                    self.dxgi_retry = Some(Instant::now() + DXGI_RETRY);
+                    note_method(2, &format!("（DXGI 不能用：{e:#}）"));
+                }
+            }
+        }
+        self.gdi.capture(area, &mut self.buf)?;
+        Ok(true)
+    }
+
+    fn capture_dxgi(&mut self, area: MonitorInfo) -> anyhow::Result<bool> {
+        match &mut self.dxgi {
+            Some(d) if d.area() == area => d.capture(&mut self.buf),
+            slot => {
+                // DXGI 剛建立時沒有畫面（要等桌面重畫），先用 GDI 抓一張當底
+                *slot = Some(crate::dxgi::Dxgi::new(area)?);
+                if let Err(e) = self.gdi.capture(area, &mut self.buf) {
+                    crate::tlog!("GDI 底圖失敗：{e:#}");
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// GDI BitBlt 擷取：程式碼小、哪裡都能用（RDP 工作階段、鎖定畫面），但每張都要整張複製。
+pub struct Gdi {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    w: u32,
+    h: u32,
+}
+
+impl Gdi {
+    pub fn new() -> Self {
+        Self { mem_dc: null_mut(), bitmap: null_mut(), old: null_mut(), w: 0, h: 0 }
     }
 
     fn release(&mut self) {
@@ -127,8 +203,8 @@ impl Capturer {
         self.old = null_mut();
     }
 
-    /// 擷取一張畫面到 `self.buf`。解析度改變時會自動重建資源。
-    pub fn capture(&mut self, area: MonitorInfo) -> anyhow::Result<()> {
+    /// 擷取 `area` 到 `buf`（會調整成 w*h*4）。解析度改變時會自動重建資源。
+    pub fn capture(&mut self, area: MonitorInfo, buf: &mut Vec<u8>) -> anyhow::Result<()> {
         let (w, h) = (area.w, area.h);
         unsafe {
             let screen_dc = GetDC(null_mut());
@@ -155,16 +231,8 @@ impl Capturer {
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
                 bmi.bmiHeader.biCompression = BI_RGB;
-                self.buf.resize((w * h * 4) as usize, 0);
-                let lines = GetDIBits(
-                    self.mem_dc,
-                    self.bitmap,
-                    0,
-                    h,
-                    self.buf.as_mut_ptr().cast(),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
+                buf.resize((w * h * 4) as usize, 0);
+                let lines = GetDIBits(self.mem_dc, self.bitmap, 0, h, buf.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
                 anyhow::ensure!(lines == h as i32, "GetDIBits 失敗");
                 Ok(())
             })();
@@ -174,7 +242,7 @@ impl Capturer {
     }
 }
 
-impl Drop for Capturer {
+impl Drop for Gdi {
     fn drop(&mut self) {
         self.release();
     }

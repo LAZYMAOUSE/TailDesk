@@ -18,6 +18,7 @@ mod capture;
 mod config;
 mod cursor;
 mod desktop;
+mod dxgi;
 mod input;
 mod keymap;
 mod server;
